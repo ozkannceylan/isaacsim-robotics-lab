@@ -1,0 +1,36 @@
+<mujoco model="ur5e_port_scene_table">
+  <!-- Lab 3 table scene. Include is inlined by runtime.resolve_mjcf_with_includes for Newton. -->
+  <include file="ur5e_probe.xml"/>
+
+  <statistic center="0.3 0 0.4" extent="1.2"/>
+
+  <visual>
+    <headlight diffuse="0.6 0.6 0.6" ambient="0.3 0.3 0.3" specular="0 0 0"/>
+    <rgba haze="0.15 0.25 0.35 1"/>
+    <global azimuth="150" elevation="-25" offwidth="1920" offheight="1080"/>
+  </visual>
+
+  <asset>
+    <material name="table_wood" rgba="0.55 0.35 0.20 1"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 0 2.5" dir="0 0 -1" directional="true"/>
+    <geom name="floor" size="2 2 0.1" type="plane" rgba="0.92 0.92 0.92 1"/>
+
+    <!-- Table body at z=0.15, top half-height 0.02 => surface z=0.17 m. -->
+    <body name="table" pos="0.4 0.0 0.15">
+      <geom name="table_top" type="box" size="0.3 0.4 0.02"
+            material="table_wood" rgba="0.55 0.35 0.20 1" contype="2" conaffinity="2"
+            solref="0.02 1.0" solimp="0.9 0.95 0.001 0.5 2"/>
+      <geom type="cylinder" pos="-0.25 -0.35 -0.08" size="0.02 0.06" rgba="0.3 0.3 0.3 1" contype="0" conaffinity="0"/>
+      <geom type="cylinder" pos="0.25 -0.35 -0.08" size="0.02 0.06" rgba="0.3 0.3 0.3 1" contype="0" conaffinity="0"/>
+      <geom type="cylinder" pos="-0.25 0.35 -0.08" size="0.02 0.06" rgba="0.3 0.3 0.3 1" contype="0" conaffinity="0"/>
+      <geom type="cylinder" pos="0.25 0.35 -0.08" size="0.02 0.06" rgba="0.3 0.3 0.3 1" contype="0" conaffinity="0"/>
+    </body>
+  </worldbody>
+
+  <sensor>
+    <force name="ee_force" site="tool_site"/>
+  </sensor>
+</mujoco>
