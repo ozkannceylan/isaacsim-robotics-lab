@@ -38,7 +38,11 @@ python labs/mujoco_port/src/demo_cube_draw.py --backend mujoco --device cpu --nu
 
 See `docs/phase2_labs_1_2.md` for Lab 1 square draw, Lab 2 Menagerie UR5e cube draw, benchmark, and WGL-safe MP4 replay. CUDA commands use `--device cuda` and fail loudly if Warp CUDA is missing.
 
+## Phase 3 Labs 3 and 4
+
+See `docs/phase3_labs_3_4.md` for Lab 3 UR5e + Robotiq 5 N hybrid force control and Lab 4 RRT* 4-box slalom. CUDA commands use `--device cuda` and fail loudly if Warp CUDA is missing.
+
 ## Docs
 
-- English: `docs/overview.md`
-- Turkish: `docs-turkish/genel-bakis.md`
+- English: `docs/overview.md`, `docs/phase2_labs_1_2.md`, `docs/phase3_labs_3_4.md`
+- Turkish: `docs-turkish/genel-bakis.md`, `docs-turkish/faz2_lab_1_2.md`, `docs-turkish/faz3_lab_3_4.md`

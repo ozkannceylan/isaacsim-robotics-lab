@@ -1,0 +1,71 @@
+# Phase 3: Labs 3 and 4 on Kit-less Newton
+
+This note ports `mujoco-robotics-lab` Labs 3 and 4 at `bccdbd146f527fa58d1519001f0df5197b3d49fa` onto the Phase 2 Newton / MuJoCo CPU stack. Pinocchio, coal, and TOPP-RA are replaced by MuJoCo 4.1.0 analytical FK / Jacobian / gravity, MuJoCo geometry collision checks, and the Lab 4 quintic timing fallback.
+
+The pinned Lab 3 source is hybrid 5 N table-contact force control plus a constant-force line-trace capstone. Lab 4 is an RRT* slalom through four staggered tabletop boxes.
+
+## Specs copied from the source labs
+
+Lab 3 uses Menagerie UR5e + Robotiq 2F-85 attached at `attachment_site` with prefix `2f85_`. Timestep is `0.001`. The table sits at `[0.45, 0.0, 0.30]` with half-size `[0.30, 0.40, 0.015]`, so the surface is `z=0.315`. The pinch site starts at `DEFAULT_APPROACH_HEIGHT = 0.315 + 0.1558 + 0.12 = 0.5908`. Approach descends at `0.05 m/s` with Cartesian impedance `Kp=800`, `Kd=80`. Contact is detected when the EMA-filtered EE-table force (`alpha=0.2`) exceeds `0.5 N`. Hybrid control then regulates `F_desired=5 N` with `K_fp=5`, `K_fi=10`, and Z damping `K_dz=30`. Hold uses `Kp=500`, `Kd=50`. The line trace runs `[0.40, 0] -> [0.45, 0]` after `1.5 s` settle, `6 s` quintic trace, and `1 s` hold, with `Kp=2000`, `Kd=100`.
+
+Lab 3 gates:
+
+- Hold: mean force within `1 N` of `5 N`, `>90%` of settled samples in `5±1 N`, max XY error `<5 mm`
+- Line trace: `>90%` of trace samples in `5±1 N`, max XY tracking error `<5 mm`
+
+Lab 4 uses the same arm and table plus four boxes:
+
+| Box | Position | Half-size |
+| --- | --- | --- |
+| box_1 | `[0.40, -0.15, 0.415]` | `[0.05, 0.05, 0.10]` |
+| box_2 | `[0.50, 0.15, 0.415]` | `[0.05, 0.05, 0.10]` |
+| box_3 | `[0.60, -0.15, 0.415]` | `[0.05, 0.05, 0.10]` |
+| box_4 | `[0.70, 0.15, 0.415]` | `[0.05, 0.05, 0.10]` |
+
+Nine Cartesian waypoints at `z=0.56` run from start `[0.32, -0.30]` to exit `[0.76, 0.00]`. RRT* uses step `0.16`, goal bias `0.20`, rewire radius `0.90`, goal tolerance `0.10`, `max_iter=2000`, and seeds `(42, 17, 7, 100, 200, 333, 500)`. Shortcutting uses `220` iterations. Minimum box clearance is `0.03 m`. Velocity and acceleration limits are scaled by `0.18` and `0.14`. Execution is joint PD + gravity with `Kp=400`, `Kd=40`.
+
+Lab 4 gates: RMS tracking `<0.05 rad`, final joint error `<0.10 rad`, min clearance `>=0.03 m`, goal EE error `<0.02 m`, zero obstacle contacts, `overflow_count==0`.
+
+## Force, collision, and Newton loading
+
+Contact force is the Lab 3 sum of EE-table `mj_contactForce` normals, taking `wrist_3_link` and every `2f85_` body. Menagerie position servos are inverted with live `actuator_length` and `actuator_velocity`, matching the source `apply_arm_torques` path. Using current `qpos` / `qvel` after `mj_step` is a different sample: those actuator fields still hold the previous transmission state.
+
+Collision truth is the executed MuJoCo geometry. Planning checks robot-obstacle, robot-table, and non-adjacent self pairs, skipping intra-gripper `2f85_` pairs. CUDA contact counts come from `mjw_data.nacon`. Actuator forces on the Warp path come from `mjw_data.qfrc_actuator.numpy()`.
+
+Newton loads the cached scene with `builder.add_mjcf(str(bundle.xml_path), ...)`. Collider filters are the collected class names `('2f85_collision', '2f85_pad_box1', '2f85_pad_box2', 'collision', 'eef_collision')`. Visual classes are `('2f85_visual', 'visual')`. Table, floor, and box geoms have no MJCF class, so ViewerGL replay sets `ShapeFlags.VISIBLE`. Overlay origins use `state.body_q + viewer.world_offsets`. Line buffers use `device=viewer.device`. `--device cuda` raises if Warp CUDA is missing.
+
+Newton converts the Robotiq closed loops into extra ball coordinates (`joint_q` length 22 versus MuJoCo `nq=14`). Lab 3/4 therefore read and write the SolverMuJoCo host `qpos` / `qvel`, and reset writes the MuJoCo 14-vector into the Newton hinge prefix.
+
+## Laptop commands (RTX 4050)
+
+```bash
+cd /path/to/isaacsim-robotics-lab
+python labs/mujoco_port/tools/setup_menagerie.py
+pytest labs/mujoco_port/tests/test_lab03_lab04.py -v --durations=10
+
+python labs/mujoco_port/labs/lab_03_ur5e_force/run.py --device cuda --mode hold \
+  --record /tmp/lab03_hold.npz --out-json /tmp/lab03_hold.json
+python labs/mujoco_port/labs/lab_03_ur5e_force/run.py --device cuda --mode line \
+  --record /tmp/lab03_line.npz --out-json /tmp/lab03_line.json
+python labs/mujoco_port/labs/lab_03_ur5e_force/run.py --device cuda --mode line \
+  --record /tmp/lab03_line.npz --render-mp4 /tmp/lab03_line.mp4 --out-json /tmp/lab03_line.json
+
+python labs/mujoco_port/labs/lab_04_rrt_slalom/run.py --device cuda \
+  --record /tmp/lab04.npz --out-json /tmp/lab04.json
+python labs/mujoco_port/labs/lab_04_rrt_slalom/run.py --device cuda \
+  --record /tmp/lab04.npz --render-mp4 /tmp/lab04.mp4 --out-json /tmp/lab04.json
+```
+
+`--render-mp4` starts a second process that reads the `.npz` and uses ViewerGL only. Do not import `mujoco.Renderer` in that process. `FFMPEG_BIN` and `FFMPEG_CODEC` override the encoder. Windows `.cmd` / `.bat` shims go through `cmd /c` via `shared/ffmpeg_encode.py` and `is_windows()`.
+
+## VM CPU results
+
+Measured on the Cloud Agent VM (`solver_mode=mujoco_cpu`, no CUDA driver):
+
+| Run | Result |
+| --- | --- |
+| Lab 3 hold | mean `4.888 N`, in-band `99.96%`, max XY `3.61 mm`, passed |
+| Lab 3 line | mean `5.002 N`, in-band `94.32%`, max XY `1.69 mm`, contact `4.823 s`, passed |
+| Lab 4 slalom | RMS `0.00058 rad`, final `0.00015 rad`, min clearance `0.03045 m`, goal `0.00014 m`, obstacle contacts `0`, planning `92.3 s`, duration `67.35 s`, passed |
+
+The original Lab 3 line trace on this VM also reports contact `4.823 s` and in-band `94.32%`. CUDA gates were not run: `--device cuda` raised `CUDA device requested but warp.is_cuda_available() is false`.

@@ -80,6 +80,12 @@ def menagerie_available(override: Path | None = None) -> bool:
     return (menagerie_dir(override) / "universal_robots_ur5e" / "ur5e.xml").is_file()
 
 
+def robotiq_available(override: Path | None = None) -> bool:
+    """Return True if Menagerie UR5e and Robotiq 2F-85 XML files are present."""
+    root = menagerie_dir(override)
+    return menagerie_available(override) and (root / "robotiq_2f85" / "2f85.xml").is_file()
+
+
 def _resolve_asset(path_str: str, asset_roots: Iterable[Path], subdir: str) -> Path:
     """Resolve a mesh or texture file against candidate asset roots."""
     raw = Path(path_str)
@@ -232,3 +238,109 @@ def build_ur5e_scene(
             actuator.forcerange = np.array([-limit, limit], dtype=np.float64)
     key = "ur5e_torque" if torque_mode else "ur5e_position"
     return export_spec_to_xml(spec, key, asset_roots=[xml_path.parent, xml_path.parent / "assets"])
+
+
+# Lab 3 / Lab 4 scene constants from mujoco-robotics-lab lab3_common / lab4_common.
+LAB34_DT = 0.001
+LAB3_TABLE_POS = np.array([0.45, 0.0, 0.30], dtype=np.float64)
+LAB3_TABLE_SIZE = np.array([0.30, 0.40, 0.015], dtype=np.float64)
+LAB4_OBSTACLE_SPECS = (
+    ("box_1", (0.40, -0.15, 0.415), (0.05, 0.05, 0.10), (0.85, 0.22, 0.22, 1.0)),
+    ("box_2", (0.50, 0.15, 0.415), (0.05, 0.05, 0.10), (0.85, 0.45, 0.10, 1.0)),
+    ("box_3", (0.60, -0.15, 0.415), (0.05, 0.05, 0.10), (0.85, 0.22, 0.22, 1.0)),
+    ("box_4", (0.70, 0.15, 0.415), (0.05, 0.05, 0.10), (0.85, 0.45, 0.10, 1.0)),
+)
+
+
+def _add_lab3_floor(spec: mujoco.MjSpec) -> None:
+    """Add the Lab 3 checker floor plane."""
+    floor = spec.worldbody.add_geom()
+    floor.name = "floor"
+    floor.type = mujoco.mjtGeom.mjGEOM_PLANE
+    floor.size = [0.0, 0.0, 0.05]
+    floor.rgba = [0.78, 0.78, 0.78, 1.0]
+
+
+def _add_lab3_table(spec: mujoco.MjSpec) -> None:
+    """Add the Lab 3 tabletop and four legs."""
+    table = spec.worldbody.add_body()
+    table.name = "table"
+    table.pos = LAB3_TABLE_POS.tolist()
+    top = table.add_geom()
+    top.name = "table_top"
+    top.type = mujoco.mjtGeom.mjGEOM_BOX
+    top.size = LAB3_TABLE_SIZE.tolist()
+    top.rgba = [0.55, 0.38, 0.20, 1.0]
+    leg_half = [0.02, 0.02, float(LAB3_TABLE_POS[2]) / 2.0]
+    leg_offsets = (
+        (0.25, 0.35, -float(LAB3_TABLE_POS[2]) / 2.0 - float(LAB3_TABLE_SIZE[2])),
+        (-0.25, 0.35, -float(LAB3_TABLE_POS[2]) / 2.0 - float(LAB3_TABLE_SIZE[2])),
+        (0.25, -0.35, -float(LAB3_TABLE_POS[2]) / 2.0 - float(LAB3_TABLE_SIZE[2])),
+        (-0.25, -0.35, -float(LAB3_TABLE_POS[2]) / 2.0 - float(LAB3_TABLE_SIZE[2])),
+    )
+    for i, (lx, ly, lz) in enumerate(leg_offsets):
+        leg = table.add_geom()
+        leg.name = f"table_leg_{i}"
+        leg.type = mujoco.mjtGeom.mjGEOM_BOX
+        leg.size = leg_half
+        leg.pos = [lx, ly, lz]
+        leg.rgba = [0.35, 0.35, 0.35, 1.0]
+
+
+def _add_lab4_obstacles(spec: mujoco.MjSpec) -> None:
+    """Add the four staggered Lab 4 slalom boxes."""
+    for name, position, half_extents, rgba in LAB4_OBSTACLE_SPECS:
+        body = spec.worldbody.add_body()
+        body.name = name
+        body.pos = list(position)
+        geom = body.add_geom()
+        geom.name = f"{name}_geom"
+        geom.type = mujoco.mjtGeom.mjGEOM_BOX
+        geom.size = list(half_extents)
+        geom.rgba = list(rgba)
+
+
+def build_ur5e_robotiq_scene(
+    menagerie_dir: Path | None = None,
+    with_table: bool = False,
+    with_obstacles: bool = False,
+) -> SceneBundle:
+    """Build Menagerie UR5e + Robotiq 2F-85, optionally with the Lab 3/4 table.
+
+    The gripper is attached at ``attachment_site`` with prefix ``2f85_``, matching
+    ``mujoco-robotics-lab`` Lab 3. Timestep is ``0.001``. Mesh paths are absolutized
+    so Newton ``add_mjcf`` can load the cached XML from a file path.
+    """
+    root = globals()["menagerie_dir"](menagerie_dir)
+    ur5e_xml = root / "universal_robots_ur5e" / "ur5e.xml"
+    grip_xml = root / "robotiq_2f85" / "2f85.xml"
+    if not ur5e_xml.is_file() or not grip_xml.is_file():
+        raise FileNotFoundError(
+            "Menagerie UR5e or Robotiq 2F-85 XML is missing. Run tools/setup_menagerie.py first."
+        )
+    spec = mujoco.MjSpec.from_file(str(ur5e_xml))
+    gripper = mujoco.MjSpec.from_file(str(grip_xml))
+    attach_site = next(site for site in spec.sites if site.name == "attachment_site")
+    spec.attach(gripper, prefix="2f85_", site=attach_site)
+    spec.option.timestep = LAB34_DT
+    _add_lab3_floor(spec)
+    if with_table or with_obstacles:
+        _add_lab3_table(spec)
+    if with_obstacles:
+        _add_lab4_obstacles(spec)
+    if with_obstacles:
+        key = "ur5e_2f85_slalom"
+    elif with_table:
+        key = "ur5e_2f85_table"
+    else:
+        key = "ur5e_2f85"
+    return export_spec_to_xml(
+        spec,
+        key,
+        asset_roots=[
+            ur5e_xml.parent,
+            ur5e_xml.parent / "assets",
+            grip_xml.parent,
+            grip_xml.parent / "assets",
+        ],
+    )
