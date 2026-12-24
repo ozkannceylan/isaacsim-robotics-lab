@@ -120,19 +120,26 @@ def _one_step(sim: Any, ctrl: np.ndarray, graph: Any | None) -> None:
             return
         import warp as wp
 
-        wp.capture_launch(graph)
+        phase = int(getattr(sim, "_graph_phase", 0))
+        wp.capture_launch(graph[phase])
         sim.state_0, sim.state_1 = sim.state_1, sim.state_0
+        sim._graph_phase = 1 - phase
         sim._refresh_overflow()
         return
     sim.step(ctrl)
 
 
-def _capture_graph(sim: NewtonBatchSim) -> Any:
+def _capture_graph(sim: NewtonBatchSim) -> tuple[Any, Any]:
+    """Capture both ping-pong directions so graph replay follows the state swap."""
     import warp as wp
 
-    with wp.ScopedCapture() as capture:
-        sim.solver.step(sim.state_0, sim.state_1, sim.control, sim.contacts, sim.dt)
-    return capture.graph
+    graphs = []
+    for state_in, state_out in ((sim.state_0, sim.state_1), (sim.state_1, sim.state_0)):
+        with wp.ScopedCapture() as capture:
+            sim.solver.step(state_in, state_out, sim.control, sim.contacts, sim.dt)
+        graphs.append(capture.graph)
+    sim._graph_phase = 0
+    return graphs[0], graphs[1]
 
 
 def time_steps(sim: Any, ctrl: np.ndarray, n_steps: int, graph: Any | None) -> float:

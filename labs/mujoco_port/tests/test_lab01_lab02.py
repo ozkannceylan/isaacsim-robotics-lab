@@ -15,7 +15,13 @@ if str(LAB_DIR) not in sys.path:
 
 from labs.lab_01_2link.run import run_lab1  # noqa: E402
 from labs.lab_02_ur5e_cube.benchmark import parse_nvidia_smi_compute_apps  # noqa: E402
-from labs.lab_02_ur5e_cube.run import run_lab2  # noqa: E402
+from labs.lab_02_ur5e_cube.run import (  # noqa: E402
+    CUBE_SIDE,
+    cube_edges,
+    cube_path,
+    cube_vertices,
+    run_lab2,
+)
 from shared.runtime import NewtonSim, require_cuda  # noqa: E402
 from shared.scenes import build_two_link_scene, build_ur5e_scene, menagerie_available  # noqa: E402
 from shared.trajectory import (  # noqa: E402
@@ -187,6 +193,20 @@ def test_scipy_time_scale_starts_and_stops_at_rest() -> None:
     assert np.allclose(pos[-1], values[-1], atol=1e-6)
     assert np.allclose(vel[0], 0.0, atol=1e-5)
     assert np.allclose(vel[-1], 0.0, atol=1e-5)
+
+
+def test_lab2_cube_path_covers_every_edge() -> None:
+    """Lab 2 walks only cube edges, covers all 12, and returns to the start."""
+    path = cube_path()
+    verts = cube_vertices()
+    edges = {frozenset(edge) for edge in cube_edges()}
+    covered = set()
+    assert path[0] == path[-1]
+    for a, b in zip(path[:-1], path[1:]):
+        length = float(np.linalg.norm(verts[a] - verts[b]))
+        assert abs(length - CUBE_SIDE) < 1e-12
+        covered.add(frozenset((a, b)))
+    assert covered == edges
 
 
 def test_lab1_cpu_square_rms_below_tenth_mm() -> None:

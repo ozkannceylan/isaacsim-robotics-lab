@@ -17,7 +17,7 @@ Bu not, iki eklemli kare çizimi ile Menagerie UR5e küp çizimini kapsar. Aşa�
 
 ## VM CPU sonuçları
 
-`pytest labs/mujoco_port/tests/test_lab01_lab02.py -v --durations=10`: 11 geçti, 4 atlandı, 6.18 s. Atlananlar CUDA kapılarıdır.
+`pytest labs/mujoco_port/tests/test_lab01_lab02.py -v --durations=10`: 12 geçti, 4 atlandı, 6.60 s. Atlananlar CUDA kapılarıdır. Lab 2 kapalı 16 parçalı küp yürüyüşünü kullanır; CPU N=1 koşusu 8001 adımdır. RMS 0.262 mm, tepe tork 19.33 Nm.
 
 Ham tanı çıktısı:
 

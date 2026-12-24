@@ -59,24 +59,25 @@ def cube_edges() -> tuple[tuple[int, int], ...]:
         (1, 2),
         (2, 3),
         (3, 0),
-        (0, 4),
         (4, 5),
-        (5, 1),
         (5, 6),
-        (6, 2),
         (6, 7),
-        (7, 3),
         (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
     )
 
 
+# Closed walk. Eight odd-degree vertices force three retraced edges.
+# Returning to vertex 0 keeps a phase wrap continuous.
+CUBE_EDGE_WALK = (0, 1, 2, 3, 0, 4, 5, 6, 7, 4, 5, 1, 2, 6, 7, 3, 0)
+
+
 def cube_path() -> list[int]:
-    """Continuous vertex walk covering every cube edge."""
-    edges = cube_edges()
-    path = [edges[0][0]]
-    for _a, b in edges:
-        path.append(b)
-    return path
+    """Return a closed vertex walk that covers every cube edge."""
+    return list(CUBE_EDGE_WALK)
 
 
 def _rotation_error(rot_des: np.ndarray, rot_cur: np.ndarray) -> np.ndarray:
@@ -517,25 +518,29 @@ def run_lab2(
     return payload
 
 
-def _capture_step_graph(sim: Any) -> Any:
-    """Capture one solver step. Caller still writes ctrl outside the graph."""
+def _capture_step_graph(sim: Any) -> tuple[Any, Any]:
+    """Capture both ping-pong solver directions.
+
+    A CUDA graph keeps the buffer addresses used at capture time. One graph
+    cannot follow a later Python swap of ``state_0`` and ``state_1``, so the
+    reverse direction is captured as a second graph.
+    """
     import warp as wp
 
     target = sim.solver if hasattr(sim, "solver") else None
     if target is None:
         raise RuntimeError("Graph capture requires a Newton solver")
-    state_0 = sim.state_0
-    state_1 = sim.state_1
-    control = sim.control
-    contacts = sim.contacts
-    dt = sim.dt
-    with wp.ScopedCapture() as capture:
-        target.step(state_0, state_1, control, contacts, dt)
-    return capture.graph
+    graphs = []
+    for state_in, state_out in ((sim.state_0, sim.state_1), (sim.state_1, sim.state_0)):
+        with wp.ScopedCapture() as capture:
+            target.step(state_in, state_out, sim.control, sim.contacts, sim.dt)
+        graphs.append(capture.graph)
+    sim._graph_phase = 0
+    return graphs[0], graphs[1]
 
 
-def _launch_graphed_step(sim: Any, ctrl: np.ndarray, graph: Any) -> None:
-    """Write CTRL_DIRECT, launch the captured solver step, then swap states."""
+def _launch_graphed_step(sim: Any, ctrl: np.ndarray, graphs: tuple[Any, Any]) -> None:
+    """Write CTRL_DIRECT, launch the graph for the current buffers, then swap."""
     import warp as wp
 
     if hasattr(sim, "write_ctrl"):
@@ -543,8 +548,10 @@ def _launch_graphed_step(sim: Any, ctrl: np.ndarray, graph: Any) -> None:
     else:
         field = getattr(getattr(sim.control, "mujoco", None), "ctrl", None)
         field.assign(np.asarray(ctrl, dtype=np.float32).reshape(-1))
-    wp.capture_launch(graph)
+    phase = int(getattr(sim, "_graph_phase", 0))
+    wp.capture_launch(graphs[phase])
     sim.state_0, sim.state_1 = sim.state_1, sim.state_0
+    sim._graph_phase = 1 - phase
     if hasattr(sim, "_refresh_overflow"):
         sim._refresh_overflow()
 
