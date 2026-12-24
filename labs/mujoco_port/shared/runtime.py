@@ -52,6 +52,23 @@ def _to_numpy(value: Any) -> np.ndarray:
     return np.asarray(value)
 
 
+def mjw_numpy_vector(mjw_data: Any, field: str, size: int) -> np.ndarray:
+    """Read a MuJoCo-ordered Warp vector with shape ``(nworld, size)`` or ``(size,)``."""
+    attr = getattr(mjw_data, field, None)
+    if attr is None or not hasattr(attr, "numpy"):
+        raise RuntimeError(f"mjw_data.{field} is missing")
+    arr = np.asarray(attr.numpy(), dtype=np.float64)
+    width = int(size)
+    if arr.ndim == 2:
+        if int(arr.shape[1]) != width:
+            raise RuntimeError(f"mjw_data.{field} shape {arr.shape} expected (*, {width})")
+        return arr[0].copy()
+    flat = arr.reshape(-1)
+    if int(flat.size) != width:
+        raise RuntimeError(f"mjw_data.{field} size {flat.size} expected {width}")
+    return flat.copy()
+
+
 def require_cuda() -> None:
     """Raise if Warp CUDA is unavailable. Never falls back to CPU."""
     try:
@@ -279,6 +296,9 @@ def sync_sim_world(sim: Any, world_id: int = 0) -> tuple[Any, Any, list[tuple[in
     """Return synced ``(mj_model, mj_data, contact_geoms)`` for contact reads."""
     if isinstance(sim, CpuMuJoCoSim):
         return sim.model, sim.data, None
+    sync_host = getattr(sim, "sync_host", None)
+    if callable(sync_host):
+        return sync_host(int(world_id))
     if not isinstance(sim, NewtonSim):
         raise TypeError(f"Unsupported sim type {type(sim)!r}")
     from shared.contacts import warp_contact_geoms
@@ -297,9 +317,9 @@ def sync_sim_world(sim: Any, world_id: int = 0) -> tuple[Any, Any, list[tuple[in
         mujoco_warp.get_data_into(mj_data, mj_model, mjw_data, world_id=int(world_id))
         contact_geoms = warp_contact_geoms(mjw_data, world_id, int(mj_data.ncon))
         q_host = np.asarray(mj_data.qpos, dtype=np.float64)
-        q_ref = sim.get_qpos()
+        q_ref = mjw_numpy_vector(mjw_data, "qpos", int(mj_model.nq))
         if q_host.shape != q_ref.shape or float(np.max(np.abs(q_host - q_ref))) > 2e-3:
-            raise RuntimeError("Newton contact data is stale: host qpos does not match joint_q")
+            raise RuntimeError("Newton contact data is stale: host qpos does not match mjw_data.qpos")
     else:
         q_host = np.asarray(mj_data.qpos, dtype=np.float64)
         q_ref = sim.get_qpos()

@@ -55,3 +55,17 @@
 - **Root cause:** The MJCF integrator is `RK4`. Newton uses that value when the solver is given the parsed integrator string.
 - **Fix:** Keep `RK4`. On the CPU backend, `implicitfast` also held cube RMSE at 5.30 mm and the raw force band at 97.6%. The shipped models stay on `RK4` until the laptop remeasures Newton step time after the self-contact excludes.
 - **Takeaway:** Change the integrator only after both the cube RMSE and the raw force band still pass on the target solver.
+
+## L-009: Lab 3 CUDA force reads must use compact solver geom ids
+
+- **Symptom:** RTX 4050 Lab 3 CUDA never detected table contact. `read_contact_force_z` stayed `0.0` while `ncon=1-2` and `mj_contactForce` showed tens of newtons.
+- **Root cause:** `skip_visual_only_geoms=True` makes `bundle.mj_model.ngeom=63` and `solver.mj_model.ngeom=29`. `table_top` is `58` on the bundle and `24` on the solver. Warp contacts use the compact ids. Host `geom1`/`geom2` after `get_data_into` can also be corrupted.
+- **Fix:** Resolve EE bodies and `table_gid` on `solver.mj_model`, match Newton-prefixed body names, read Warp `contact.geom`, and raise if an id is outside that model.
+- **Takeaway:** Contact ids belong to the model that produced the contact arrays.
+
+## L-010: One `get_data_into` per CUDA step is enough
+
+- **Symptom:** Lab 3 CUDA issued `8` full `get_data_into` copies per `1 ms` step, about `217 ms/step` on an RTX 4050.
+- **Root cause:** `sync_sim_world`, `get_qpos()`, torque inversion, and force reads each copied the whole Warp state. `get_qpos()` itself called `_solver_mj()`.
+- **Fix:** Cache one host snapshot per `_step_seq`. Read `qpos`, `qvel`, `actuator_length`, and `actuator_velocity` from `mjw_data`. Skip the copy when `nacon==0`.
+- **Takeaway:** Device vectors are cheap. A full host sync is not.

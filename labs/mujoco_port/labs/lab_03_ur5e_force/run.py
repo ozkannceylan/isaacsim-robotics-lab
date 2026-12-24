@@ -12,6 +12,7 @@ import argparse
 import json
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,14 @@ if str(LAB_DIR) not in sys.path:
     sys.path.insert(0, str(LAB_DIR))
 
 from shared.analytical import AnalyticalModel  # noqa: E402
-from shared.lab34_runtime import live_ncon, make_lab34_sim, sim_arm_torques_to_ctrl, sim_mj_model_data  # noqa: E402
+from shared.lab34_runtime import (  # noqa: E402
+    live_ncon,
+    make_lab34_sim,
+    sim_arm_torques_to_ctrl,
+    sim_mj_model_data,
+    sim_runtime_metrics,
+    sim_solver_mj_model,
+)
 from shared.robotiq import (  # noqa: E402
     DEFAULT_APPROACH_HEIGHT,
     DT,
@@ -128,8 +136,38 @@ def compute_hybrid_torque(
     return tau, force_integral
 
 
+def _solver_contact_ids(sim: Any) -> tuple[list[int], int]:
+    """Resolve EE bodies and the table geom on the model that owns contact ids."""
+    mj_model = sim_solver_mj_model(sim)
+    ee_ids = ee_body_ids(mj_model)
+    table_gid = table_geom_id(mj_model)
+    if int(table_gid) < 0 or int(table_gid) >= int(mj_model.ngeom):
+        raise RuntimeError(
+            f"table_gid {table_gid} is outside solver ngeom {int(mj_model.ngeom)}"
+        )
+    table_body = int(mj_model.geom_bodyid[int(table_gid)])
+    if table_body < 0 or table_body >= int(mj_model.nbody):
+        raise RuntimeError(
+            f"table geom_bodyid {table_body} is outside solver nbody {int(mj_model.nbody)}"
+        )
+    return ee_ids, table_gid
+
+
 def _read_force(sim: Any, ee_ids: list[int], table_gid: int) -> float:
+    if live_ncon(sim) == 0:
+        return 0.0
     mj_model, mj_data, contact_geoms = sim_mj_model_data(sim)
+    if int(table_gid) >= int(mj_model.ngeom):
+        raise RuntimeError(
+            f"table_gid {table_gid} is outside contact mj_model.ngeom {int(mj_model.ngeom)}"
+        )
+    if contact_geoms is not None:
+        ngeom = int(mj_model.ngeom)
+        for g1, g2 in contact_geoms:
+            if int(g1) < 0 or int(g2) < 0 or int(g1) >= ngeom or int(g2) >= ngeom:
+                raise RuntimeError(
+                    f"contact_geoms {(g1, g2)} mismatch solver ngeom {ngeom}"
+                )
     return read_contact_force_z(mj_model, mj_data, ee_ids, table_gid, contact_geoms)
 
 
@@ -155,8 +193,7 @@ def run_hybrid_force_sim(
     sim = make_lab34_sim(bundle, device)
     q_start = compute_above_table_config(analytical, xy_des)
     sim.reset(pad_arm_qpos(bundle.mj_model, q_start))
-    ee_ids = ee_body_ids(bundle.mj_model)
-    table_gid = table_geom_id(bundle.mj_model)
+    ee_ids, table_gid = _solver_contact_ids(sim)
     n_steps = int(duration / DT)
     time_arr = np.zeros(n_steps)
     q_arr = np.zeros((n_steps, bundle.mj_model.nq))
@@ -230,8 +267,7 @@ def run_line_trace(
     xy_traj, xyd_traj = generate_line_trajectory(xy_start, xy_end, trace_duration, DT)
     q_start = compute_above_table_config(analytical, xy_start)
     sim.reset(pad_arm_qpos(bundle.mj_model, q_start))
-    ee_ids = ee_body_ids(bundle.mj_model)
-    table_gid = table_geom_id(bundle.mj_model)
+    ee_ids, table_gid = _solver_contact_ids(sim)
     n_steps = int(15.0 / DT)
     time_list: list[float] = []
     q_list: list[np.ndarray] = []
@@ -340,6 +376,9 @@ def _apply_step(sim: Any, analytical: AnalyticalModel, tau: np.ndarray, graph: A
     from labs.lab_02_ur5e_cube.run import _launch_graphed_step
 
     _launch_graphed_step(sim, ctrl, graph)
+    note_step = getattr(sim, "note_solver_step", None)
+    if callable(note_step):
+        note_step()
 
 
 def _hybrid_metrics(results: dict[str, np.ndarray], xy_des: np.ndarray, gains: HybridGains) -> dict[str, Any]:
@@ -410,6 +449,7 @@ def run_lab3(
         raise ValueError("Lab 3 force control is N=1; contact wrenches are read per world")
     if device == "cuda":
         require_cuda()
+    wall_t0 = time.perf_counter()
     if mode == "hold":
         gains = HybridGains()
         results = run_hybrid_force_sim(device=device, gains=gains, graphed=graphed)
@@ -422,8 +462,10 @@ def run_lab3(
         xy_des = LINE_END
     else:
         raise ValueError("mode must be 'hold' or 'line'")
+    wall_s = time.perf_counter() - wall_t0
     sim = results["sim"]
     backend = sim.metrics()
+    ncon_max = int(np.max(results["ncon"])) if len(results["ncon"]) else 0
     payload: dict[str, object] = {
         "lab": "lab_03_ur5e_force",
         "mode": mode,
@@ -431,7 +473,7 @@ def run_lab3(
         "device_name": backend.get("device_name", backend.get("backend_env", device)),
         "solver_mode": backend["solver_mode"],
         "overflow_count": int(backend["overflow_count"]),
-        "ncon": int(np.max(results["ncon"])) if len(results["ncon"]) else 0,
+        "ncon": ncon_max,
         "ncon_final": int(results["ncon"][-1]) if len(results["ncon"]) else 0,
         "num_envs": 1,
         "graphed": int(graphed),
@@ -441,6 +483,7 @@ def run_lab3(
         "visual_classes": list(results["bundle"].visual_classes),
         "collider_classes": list(results["bundle"].collider_classes),
         **metrics,
+        **sim_runtime_metrics(sim, len(results["ncon"]), wall_s, ncon_max),
         "passed": bool(metrics["passed"] and int(backend["overflow_count"]) == 0),
     }
     if record is not None:

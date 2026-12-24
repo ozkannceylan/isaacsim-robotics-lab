@@ -15,11 +15,17 @@ if str(LAB_DIR) not in sys.path:
     sys.path.insert(0, str(LAB_DIR))
 
 from labs.lab_03_ur5e_force.run import (  # noqa: E402
+    CONTACT_DETECT_N,
+    DEFAULT_APPROACH_HEIGHT,
+    DT,
     F_DESIRED,
     HybridGains,
+    TABLE_SURFACE_Z,
     TRACE_KD,
     TRACE_KP,
     XY_HOLD,
+    _read_force,
+    _solver_contact_ids,
     generate_line_trajectory,
     run_hybrid_force_sim,
     run_lab3,
@@ -29,7 +35,16 @@ from labs.lab_03_ur5e_force.run import (  # noqa: E402
 )
 from labs.lab_04_rrt_slalom.run import run_lab4  # noqa: E402
 from shared.analytical import AnalyticalModel  # noqa: E402
-from shared.lab34_runtime import NewtonFileSim, make_lab34_sim, sim_mj_model_data  # noqa: E402
+from shared.lab34_runtime import (  # noqa: E402
+    NewtonFileSim,
+    live_ncon,
+    make_lab34_sim,
+    obstacle_contacts,
+    sim_arm_torques_to_ctrl,
+    sim_mj_model_data,
+    sim_solver_mj_model,
+)
+from shared.runtime import CpuMuJoCoSim, sync_sim_world  # noqa: E402
 from shared.planning import (  # noqa: E402
     MIN_CLEARANCE_M,
     SLALOM_WAYPOINTS,
@@ -40,11 +55,17 @@ from shared.planning import (  # noqa: E402
     shortcut_path,
 )
 from shared.robotiq import (  # noqa: E402
+    arm_qpos,
+    arm_qvel,
+    clip_torques,
     compute_above_table_config,
     ee_body_ids,
+    gravity_torque,
     newton_collider_classes,
     pad_arm_qpos,
     read_contact_force_z,
+    site_jacobian_arm,
+    site_pose,
     table_geom_id,
 )
 from shared.runtime import require_cuda  # noqa: E402
@@ -172,6 +193,10 @@ class TestLab3ForceControl:
         assert payload["solver_mode"] == "mujoco_cpu"
         assert payload["f_desired_n"] == 5.0
         assert payload["overflow_count"] == 0
+        assert payload["get_data_into_calls"] == 0
+        assert payload["wall_s"] > 0.0
+        assert payload["ms_per_step"] > 0.0
+        assert "ncon_max" in payload
 
 
 class TestLab4Planning:
@@ -216,6 +241,10 @@ class TestLab4Planning:
         assert payload["obstacle_contact_count"] == 0
         assert payload["overflow_count"] == 0
         assert payload["n_waypoints"] == 9
+        assert payload["get_data_into_calls"] == 0
+        assert payload["wall_s"] > 0.0
+        assert payload["ms_per_step"] > 0.0
+        assert payload["ncon_max"] >= 0
 
 
 @pytest.mark.skipif(not _newton_available(), reason="Newton is not installed")
@@ -232,3 +261,235 @@ def test_newton_cpu_file_sim_resets(table_bundle) -> None:
     mj_model, mj_data, _geoms = sim_mj_model_data(sim)
     assert mj_model.nq == 14
     assert mj_data.qpos.shape[0] == 14
+
+
+class _WarpArray:
+    """Minimal Warp-like array used to mock ``mjw_data`` fields."""
+
+    def __init__(self, value: np.ndarray) -> None:
+        self._value = np.asarray(value)
+
+    def numpy(self) -> np.ndarray:
+        return self._value
+
+
+class _MockMjwData:
+    """Host-backed stand-in for CUDA ``mjw_data`` on this CPU-only VM."""
+
+    def __init__(self, mj_model: mujoco.MjModel, mj_data: mujoco.MjData, ncon: int) -> None:
+        self.qpos = _WarpArray(np.asarray(mj_data.qpos, dtype=np.float64).reshape(1, int(mj_model.nq)))
+        self.qvel = _WarpArray(np.asarray(mj_data.qvel, dtype=np.float64).reshape(1, int(mj_model.nv)))
+        self.actuator_length = _WarpArray(
+            np.asarray(mj_data.actuator_length, dtype=np.float64).reshape(1, int(mj_model.nu))
+        )
+        self.actuator_velocity = _WarpArray(
+            np.asarray(mj_data.actuator_velocity, dtype=np.float64).reshape(1, int(mj_model.nu))
+        )
+        self.nacon = _WarpArray(np.array([int(ncon)], dtype=np.int32))
+        self.ncon = self.nacon
+        self.naconmax = max(int(ncon), 1)
+
+
+def _cpu_table_contact_state(table_bundle) -> tuple[np.ndarray, np.ndarray]:
+    """Descend the CPU Lab 3 approach until the first table contact."""
+    analytical = AnalyticalModel(table_bundle.mj_model, table_bundle.robot_root_body_id)
+    q_start = compute_above_table_config(analytical, np.array([0.4, 0.0]))
+    cpu = CpuMuJoCoSim(table_bundle)
+    cpu.reset(pad_arm_qpos(table_bundle.mj_model, q_start))
+    for i in range(6000):
+        t = i * DT
+        q = arm_qpos(cpu.get_qpos())
+        qd = arm_qvel(cpu.get_qvel())
+        z_target = max(DEFAULT_APPROACH_HEIGHT - 0.05 * t, TABLE_SURFACE_Z - 0.002)
+        x_target = np.array([0.4, 0.0, z_target], dtype=np.float64)
+        pos, _rot = site_pose(analytical, q)
+        jac = site_jacobian_arm(analytical, q)[:3, :]
+        force = 800.0 * (x_target - pos) + 80.0 * (-(jac @ qd))
+        tau = clip_torques(jac.T @ force + gravity_torque(analytical, q))
+        cpu.step(sim_arm_torques_to_ctrl(cpu, tau))
+        if int(cpu.data.ncon) > 0:
+            return cpu.get_qpos().copy(), cpu.get_qvel().copy()
+    raise RuntimeError("CPU Lab 3 approach never reached table contact")
+
+
+def _install_mock_warp(sim: NewtonFileSim, monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    """Pretend a newton-cpu solver is CUDA and count ``get_data_into`` calls."""
+    mj_model, mj_data = sim._solver_model_data()
+    mock = _MockMjwData(mj_model, mj_data, int(mj_data.ncon))
+    if not hasattr(sim, "_original_mjw_data"):
+        sim._original_mjw_data = sim.solver.mjw_data
+    sim.solver_mode = "mujoco_warp"
+    sim.solver.mjw_data = mock
+    calls = {"n": 0}
+
+    def _fake_get_data_into(*_args, **_kwargs) -> None:
+        calls["n"] += 1
+
+    def _fake_warp_geoms(_mjw_data, _world_id, ncon: int) -> list[tuple[int, int]]:
+        pairs = []
+        for i in range(int(ncon)):
+            contact = mj_data.contact[i]
+            pairs.append((int(contact.geom1), int(contact.geom2)))
+        return pairs
+
+    import mujoco_warp
+    import shared.contacts as contacts
+
+    monkeypatch.setattr(mujoco_warp, "get_data_into", _fake_get_data_into)
+    monkeypatch.setattr(contacts, "warp_contact_geoms", _fake_warp_geoms)
+    sim.get_data_into_calls = 0
+    sim.note_solver_step()
+    return calls
+
+
+@pytest.mark.skipif(not _newton_available(), reason="Newton is not installed")
+def test_compact_solver_geom_ids_read_table_force(table_bundle) -> None:
+    """Compact solver ids, not bundle ids, must drive the Lab 3 force reader."""
+    assert int(table_bundle.mj_model.ngeom) == 63
+    assert table_geom_id(table_bundle.mj_model) == 58
+    assert int(mujoco.mj_name2id(table_bundle.mj_model, mujoco.mjtObj.mjOBJ_GEOM, "2f85_right_pad1")) == 42
+    qpos, qvel = _cpu_table_contact_state(table_bundle)
+    sim = NewtonFileSim(table_bundle, device="newton-cpu")
+    sim.reset(qpos, qvel)
+    solver_model = sim_solver_mj_model(sim)
+    ee_ids, table_gid = _solver_contact_ids(sim)
+    fz = 0.0
+    mj_model = solver_model
+    mj_data = sim.solver.mj_data
+    for _ in range(8):
+        sim.step(np.zeros(solver_model.nu))
+        mj_model, mj_data, _geoms = sim_mj_model_data(sim)
+        if int(mj_data.ncon) > 0:
+            fz = read_contact_force_z(mj_model, mj_data, ee_ids, table_gid, None)
+            if fz > 0.0:
+                break
+    assert int(solver_model.ngeom) == 29
+    assert table_geom_id(solver_model) == 24
+    pad_gid = None
+    for geom_id in range(int(solver_model.ngeom)):
+        name = mujoco.mj_id2name(solver_model, mujoco.mjtObj.mjOBJ_GEOM, geom_id) or ""
+        if name.endswith("2f85_right_pad1_44") or name.endswith("/2f85_right_pad1_44"):
+            pad_gid = geom_id
+            break
+    assert pad_gid == 16
+    assert table_gid == 24
+    assert ee_ids
+    assert int(mj_data.ncon) >= 1
+    contact_geoms = [
+        (int(mj_data.contact[i].geom1), int(mj_data.contact[i].geom2)) for i in range(int(mj_data.ncon))
+    ]
+    assert (16, 24) in contact_geoms or (24, 16) in contact_geoms
+    host_pairs = list(contact_geoms)
+    mj_data.contact[0].geom1 = 20
+    mj_data.contact[0].geom2 = -1
+    fz = read_contact_force_z(mj_model, mj_data, ee_ids, table_gid, contact_geoms)
+    assert fz > 0.0
+    with pytest.raises(RuntimeError, match="table_gid"):
+        read_contact_force_z(mj_model, mj_data, ee_ids, 58, contact_geoms)
+    for i, (g1, g2) in enumerate(host_pairs):
+        mj_data.contact[i].geom1 = g1
+        mj_data.contact[i].geom2 = g2
+
+
+@pytest.mark.skipif(not _newton_available(), reason="Newton is not installed")
+def test_get_data_into_call_counts(table_bundle, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Free-space steps must not sync; contact steps sync at most once."""
+    analytical = AnalyticalModel(table_bundle.mj_model, table_bundle.robot_root_body_id)
+    q_above = compute_above_table_config(analytical, np.array([0.4, 0.0]))
+    sim = NewtonFileSim(table_bundle, device="newton-cpu")
+    sim.reset(pad_arm_qpos(table_bundle.mj_model, q_above))
+    assert live_ncon(sim) == 0
+    calls = _install_mock_warp(sim, monkeypatch)
+    ee_ids, table_gid = _solver_contact_ids(sim)
+    sim.get_qpos()
+    sim.get_qvel()
+    assert live_ncon(sim) == 0
+    assert _read_force(sim, ee_ids, table_gid) == 0.0
+    assert obstacle_contacts(sim) == []
+    sim_arm_torques_to_ctrl(sim, np.zeros(6))
+    assert calls["n"] == 0
+    assert sim.get_data_into_calls == 0
+
+    qpos, qvel = _cpu_table_contact_state(table_bundle)
+    sim.solver_mode = "newton_cpu"
+    sim.solver.mjw_data = sim._original_mjw_data
+    sim.reset(qpos, qvel)
+    for _ in range(8):
+        sim.step(np.zeros(sim.solver.mj_model.nu))
+        if int(sim.solver.mj_data.ncon) > 0:
+            break
+    assert int(sim.solver.mj_data.ncon) > 0
+    calls = _install_mock_warp(sim, monkeypatch)
+    assert live_ncon(sim) > 0
+    ee_ids, table_gid = _solver_contact_ids(sim)
+    fz = _read_force(sim, ee_ids, table_gid)
+    assert fz > 0.0
+    sync_sim_world(sim, 0)
+    sim_mj_model_data(sim)
+    sim_arm_torques_to_ctrl(sim, np.zeros(6))
+    assert calls["n"] <= 1
+    assert sim.get_data_into_calls <= 1
+
+
+@pytest.mark.skipif(not _newton_available(), reason="Newton is not installed")
+def test_device_state_matches_host_mj_data(table_bundle) -> None:
+    """Device-read qpos/qvel/actuator fields must match host mj_data."""
+    analytical = AnalyticalModel(table_bundle.mj_model, table_bundle.robot_root_body_id)
+    q_above = compute_above_table_config(analytical, np.array([0.4, 0.0]))
+    sim = NewtonFileSim(table_bundle, device="newton-cpu")
+    sim.reset(pad_arm_qpos(table_bundle.mj_model, q_above))
+    sim.step(np.zeros(sim.solver.mj_model.nu))
+    mj_model, mj_data = sim._solver_model_data()
+    host_qpos = np.asarray(mj_data.qpos, dtype=np.float64).copy()
+    host_qvel = np.asarray(mj_data.qvel, dtype=np.float64).copy()
+    host_length = np.asarray(mj_data.actuator_length, dtype=np.float64).copy()
+    host_velocity = np.asarray(mj_data.actuator_velocity, dtype=np.float64).copy()
+    mock = _MockMjwData(mj_model, mj_data, int(mj_data.ncon))
+    sim.solver.mjw_data = mock
+    sim.solver_mode = "mujoco_warp"
+    assert np.allclose(sim.get_qpos(), host_qpos)
+    assert np.allclose(sim.get_qvel(), host_qvel)
+    assert np.allclose(sim.device_actuator_length(), host_length)
+    assert np.allclose(sim.device_actuator_velocity(), host_velocity)
+    ctrl_host = sim_arm_torques_to_ctrl(sim, np.array([1.0, -0.5, 0.25, 0.1, -0.1, 0.05]))
+    assert ctrl_host.shape[0] == int(mj_model.nu)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not _cuda_available(), reason="CUDA is not available")
+def test_cuda_lab3_contact_and_lab4_step_cost(table_bundle, slalom_bundle) -> None:
+    """CUDA Lab 3 must see table force; Lab 4 must keep step cost bounded."""
+    analytical = AnalyticalModel(table_bundle.mj_model, table_bundle.robot_root_body_id)
+    q_above = compute_above_table_config(analytical, np.array([0.4, 0.0]))
+    lab3 = make_lab34_sim(table_bundle, "cuda")
+    lab3.reset(pad_arm_qpos(table_bundle.mj_model, q_above))
+    ee_ids, table_gid = _solver_contact_ids(lab3)
+    assert live_ncon(lab3) == 0
+    assert _read_force(lab3, ee_ids, table_gid) == 0.0
+    qpos, qvel = _cpu_table_contact_state(table_bundle)
+    lab3.reset(qpos, qvel)
+    lab3.step(np.zeros(lab3.solver.mj_model.nu))
+    fz = _read_force(lab3, ee_ids, table_gid)
+    contact_established = bool(fz > CONTACT_DETECT_N)
+    assert fz > 0.0
+    assert contact_established
+    assert lab3.get_data_into_calls <= 2
+
+    lab4 = make_lab34_sim(slalom_bundle, "cuda")
+    t0 = __import__("time").perf_counter()
+    n_steps = 20
+    for _ in range(n_steps):
+        ncon = live_ncon(lab4)
+        if ncon == 0:
+            assert obstacle_contacts(lab4, obstacle_tokens=("box_",)) == []
+        lab4.get_qpos()
+        lab4.get_qvel()
+        sim_arm_torques_to_ctrl(lab4, np.zeros(6))
+        lab4.step(np.zeros(lab4.solver.mj_model.nu))
+    wall_s = __import__("time").perf_counter() - t0
+    ms_per_step = 1000.0 * wall_s / n_steps
+    if int(np.max([live_ncon(lab4)])) == 0:
+        assert lab4.get_data_into_calls == 0
+    else:
+        assert lab4.get_data_into_calls <= n_steps + 2
+    assert ms_per_step < 120.0

@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 
 from shared.robotiq import GRIPPER_OPEN_CTRL, add_bundle_mjcf, arm_torques_to_ctrl, newton_collider_classes
-from shared.runtime import CpuMuJoCoSim, NewtonSim, require_cuda
+from shared.runtime import CpuMuJoCoSim, NewtonSim, mjw_numpy_vector, require_cuda
 from shared.scenes import SceneBundle
 
 
@@ -56,6 +56,10 @@ class NewtonFileSim(NewtonSim):
         self.njmax = int(bundle.njmax)
         self.nconmax = int(bundle.nconmax)
         self.overflow_count = 0
+        self._step_seq = 0
+        self._sync_seq = -1
+        self._sync_cache: tuple[Any, Any, list[tuple[int, int]] | None] | None = None
+        self.get_data_into_calls = 0
         mj_model = getattr(self.solver, "mj_model", None)
         self.dt = float(bundle.mj_model.opt.timestep if mj_model is None else mj_model.opt.timestep)
         if mj_model is not None:
@@ -68,20 +72,61 @@ class NewtonFileSim(NewtonSim):
                 gap.fill_(0.0)
         self.reset()
 
-    def _solver_mj(self) -> tuple[Any, Any]:
-        """Return the SolverMuJoCo host model/data, syncing Warp state on CUDA."""
+    def note_solver_step(self) -> None:
+        """Invalidate the per-step host snapshot after reset or a solver advance."""
+        self._step_seq += 1
+        self._sync_seq = -1
+        self._sync_cache = None
+
+    def _solver_model_data(self) -> tuple[Any, Any]:
+        """Return SolverMuJoCo host model/data without copying Warp state."""
         mj_model = getattr(self.solver, "mj_model", None)
         mj_data = getattr(self.solver, "mj_data", None)
         if mj_model is None or mj_data is None:
             raise RuntimeError("Newton solver does not expose mj_model/mj_data")
+        return mj_model, mj_data
+
+    def _solver_mj(self) -> tuple[Any, Any]:
+        """Return host model/data, syncing Warp state at most once per step."""
+        mj_model, mj_data, _contact_geoms = self.sync_host(0)
+        return mj_model, mj_data
+
+    def sync_host(self, world_id: int = 0) -> tuple[Any, Any, list[tuple[int, int]] | None]:
+        """Return a cached ``(mj_model, mj_data, contact_geoms)`` snapshot for this step."""
+        if self._sync_cache is not None and self._sync_seq == self._step_seq:
+            return self._sync_cache
+        mj_model, mj_data = self._solver_model_data()
+        contact_geoms = None
         if self.solver_mode == "mujoco_warp":
             mjw_data = getattr(self.solver, "mjw_data", None)
             if mjw_data is None:
                 raise RuntimeError("GPU SolverMuJoCo is missing mjw_data")
             import mujoco_warp
+            from shared.contacts import warp_contact_geoms
 
-            mujoco_warp.get_data_into(mj_data, mj_model, mjw_data, world_id=0)
-        return mj_model, mj_data
+            self.get_data_into_calls += 1
+            mujoco_warp.get_data_into(mj_data, mj_model, mjw_data, world_id=int(world_id))
+            contact_geoms = warp_contact_geoms(mjw_data, world_id, int(mj_data.ncon))
+            q_host = np.asarray(mj_data.qpos, dtype=np.float64)
+            q_ref = mjw_numpy_vector(mjw_data, "qpos", int(mj_model.nq))
+            if q_host.shape != q_ref.shape or float(np.max(np.abs(q_host - q_ref))) > 2e-3:
+                raise RuntimeError("Newton contact data is stale: host qpos does not match mjw_data.qpos")
+            if contact_geoms is not None:
+                ngeom = int(mj_model.ngeom)
+                for g1, g2 in contact_geoms:
+                    if g1 < 0 or g2 < 0 or g1 >= ngeom or g2 >= ngeom:
+                        raise RuntimeError(
+                            f"Warp contact geom ids ({g1}, {g2}) are outside solver ngeom {ngeom}"
+                        )
+        else:
+            q_host = np.asarray(mj_data.qpos, dtype=np.float64)
+            q_ref = self.get_qpos()
+            if float(np.max(np.abs(q_host[: q_ref.size] - q_ref))) > 2e-3:
+                raise RuntimeError("Newton CPU contact data is stale relative to host qpos")
+        snapshot = (mj_model, mj_data, contact_geoms)
+        self._sync_cache = snapshot
+        self._sync_seq = self._step_seq
+        return snapshot
 
     def reset(self, qpos: np.ndarray | None = None, qvel: np.ndarray | None = None) -> None:
         """Write MuJoCo ``qpos`` / ``qvel`` into the Newton hinge prefix.
@@ -111,17 +156,50 @@ class NewtonFileSim(NewtonSim):
         newton.eval_fk(self.newton_model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0)
         self.solver.step(self.state_0, self.state_1, self.control, self.contacts, 0.0)
         self.state_0, self.state_1 = self.state_1, self.state_0
+        self.note_solver_step()
         self._refresh_overflow()
 
+    def step(self, ctrl: np.ndarray | None = None) -> None:
+        """Write CTRL_DIRECT commands and advance one step."""
+        if ctrl is not None:
+            self.write_ctrl(ctrl)
+        self.solver_step()
+
     def get_qpos(self) -> np.ndarray:
-        """Return MuJoCo-ordered ``qpos`` from the SolverMuJoCo host state."""
-        _mj_model, mj_data = self._solver_mj()
+        """Return MuJoCo-ordered ``qpos``. CUDA reads ``mjw_data.qpos`` directly."""
+        mj_model, mj_data = self._solver_model_data()
+        if self.solver_mode == "mujoco_warp":
+            mjw_data = getattr(self.solver, "mjw_data", None)
+            if mjw_data is None:
+                raise RuntimeError("GPU SolverMuJoCo is missing mjw_data")
+            return mjw_numpy_vector(mjw_data, "qpos", int(mj_model.nq))
         return np.asarray(mj_data.qpos, dtype=np.float64).copy()
 
     def get_qvel(self) -> np.ndarray:
-        """Return MuJoCo-ordered ``qvel`` from the SolverMuJoCo host state."""
-        _mj_model, mj_data = self._solver_mj()
+        """Return MuJoCo-ordered ``qvel``. CUDA reads ``mjw_data.qvel`` directly."""
+        mj_model, mj_data = self._solver_model_data()
+        if self.solver_mode == "mujoco_warp":
+            mjw_data = getattr(self.solver, "mjw_data", None)
+            if mjw_data is None:
+                raise RuntimeError("GPU SolverMuJoCo is missing mjw_data")
+            return mjw_numpy_vector(mjw_data, "qvel", int(mj_model.nv))
         return np.asarray(mj_data.qvel, dtype=np.float64).copy()
+
+    def device_actuator_length(self) -> np.ndarray:
+        """Return CUDA ``mjw_data.actuator_length`` in MuJoCo actuator order."""
+        mj_model, _mj_data = self._solver_model_data()
+        mjw_data = getattr(self.solver, "mjw_data", None)
+        if mjw_data is None:
+            raise RuntimeError("GPU SolverMuJoCo is missing mjw_data")
+        return mjw_numpy_vector(mjw_data, "actuator_length", int(mj_model.nu))
+
+    def device_actuator_velocity(self) -> np.ndarray:
+        """Return CUDA ``mjw_data.actuator_velocity`` in MuJoCo actuator order."""
+        mj_model, _mj_data = self._solver_model_data()
+        mjw_data = getattr(self.solver, "mjw_data", None)
+        if mjw_data is None:
+            raise RuntimeError("GPU SolverMuJoCo is missing mjw_data")
+        return mjw_numpy_vector(mjw_data, "actuator_velocity", int(mj_model.nu))
 
     def write_ctrl(self, ctrl: np.ndarray) -> None:
         """Write CTRL_DIRECT actuator commands."""
@@ -134,6 +212,7 @@ class NewtonFileSim(NewtonSim):
         """Advance one solver step and swap the ping-pong states."""
         self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.dt)
         self.state_0, self.state_1 = self.state_1, self.state_0
+        self.note_solver_step()
         self._refresh_overflow()
 
     def gpu_nacon(self) -> int:
@@ -167,6 +246,7 @@ class NewtonFileSim(NewtonSim):
             payload["nacon"] = payload["ncon"]
         payload["device_name"] = "cuda" if self.solver_mode == "mujoco_warp" else "newton-cpu"
         payload["collider_classes"] = list(newton_collider_classes(self.bundle.collider_classes))
+        payload["get_data_into_calls"] = int(self.get_data_into_calls)
         return payload
 
 
@@ -183,6 +263,16 @@ def make_lab34_sim(bundle: SceneBundle, device: str):
     raise ValueError(f"device must be 'cuda', 'cpu', or 'newton-cpu', got {device!r}")
 
 
+def sim_solver_mj_model(sim: Any) -> Any:
+    """Return the MuJoCo model whose geom/body ids match live contacts."""
+    if isinstance(sim, CpuMuJoCoSim):
+        return sim.model
+    mj_model = getattr(getattr(sim, "solver", None), "mj_model", None)
+    if mj_model is None:
+        raise RuntimeError("Newton solver does not expose mj_model")
+    return mj_model
+
+
 def sim_mj_model_data(sim: Any) -> tuple[Any, Any, list[tuple[int, int]] | None]:
     """Return ``(mj_model, mj_data, contact_geoms)`` for contact-force reads."""
     if isinstance(sim, CpuMuJoCoSim):
@@ -196,6 +286,16 @@ def sim_mj_model_data(sim: Any) -> tuple[Any, Any, list[tuple[int, int]] | None]
 
 def sim_arm_torques_to_ctrl(sim: Any, tau: np.ndarray, gripper_ctrl: float = GRIPPER_OPEN_CTRL) -> np.ndarray:
     """Invert Menagerie servos from the live ``actuator_length`` / ``actuator_velocity``."""
+    if isinstance(sim, NewtonFileSim) and sim.solver_mode == "mujoco_warp":
+        mj_model, mj_data = sim._solver_model_data()
+        return arm_torques_to_ctrl(
+            mj_model,
+            mj_data,
+            tau,
+            gripper_ctrl=gripper_ctrl,
+            actuator_length=sim.device_actuator_length(),
+            actuator_velocity=sim.device_actuator_velocity(),
+        )
     mj_model, mj_data, _contact_geoms = sim_mj_model_data(sim)
     return arm_torques_to_ctrl(mj_model, mj_data, tau, gripper_ctrl=gripper_ctrl)
 
@@ -214,15 +314,24 @@ def contact_pairs_with_distance(sim: Any) -> list[tuple[str, str, float]]:
     """Return contacting geom-name pairs and signed distances after a host sync."""
     import mujoco
 
+    if live_ncon(sim) == 0:
+        return []
     mj_model, mj_data, contact_geoms = sim_mj_model_data(sim)
     pairs: list[tuple[str, str, float]] = []
     ncon = int(mj_data.ncon)
+    ngeom = int(mj_model.ngeom)
+    if contact_geoms is not None and len(contact_geoms) != ncon:
+        raise RuntimeError(f"contact_geoms length {len(contact_geoms)} != ncon {ncon}")
     for i in range(ncon):
         contact = mj_data.contact[i]
         if contact_geoms is None:
             g1, g2 = int(contact.geom1), int(contact.geom2)
         else:
             g1, g2 = int(contact_geoms[i][0]), int(contact_geoms[i][1])
+        if g1 < 0 or g2 < 0 or g1 >= ngeom or g2 >= ngeom:
+            raise RuntimeError(
+                f"contact geom ids ({g1}, {g2}) are outside mj_model.ngeom {ngeom}"
+            )
         n1 = mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_GEOM, g1) or f"geom_{g1}"
         n2 = mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_GEOM, g2) or f"geom_{g2}"
         pairs.append((n1, n2, float(contact.dist)))
@@ -231,6 +340,8 @@ def contact_pairs_with_distance(sim: Any) -> list[tuple[str, str, float]]:
 
 def obstacle_contacts(sim: Any, obstacle_tokens: tuple[str, ...] = ("box_", "table")) -> list[tuple[str, str, float]]:
     """Return contacts whose names mention an obstacle or table token and ``dist <= 0``."""
+    if live_ncon(sim) == 0:
+        return []
     hits = []
     for n1, n2, dist in contact_pairs_with_distance(sim):
         if dist > 0.0:
@@ -239,3 +350,14 @@ def obstacle_contacts(sim: Any, obstacle_tokens: tuple[str, ...] = ("box_", "tab
         if any(token in joined for token in obstacle_tokens):
             hits.append((n1, n2, dist))
     return hits
+
+
+def sim_runtime_metrics(sim: Any, n_steps: int, wall_s: float, ncon_max: int) -> dict[str, float | int]:
+    """Return apples-to-apples step-cost fields for Lab 3/4 JSON payloads."""
+    steps = max(int(n_steps), 1)
+    return {
+        "get_data_into_calls": int(getattr(sim, "get_data_into_calls", 0)),
+        "wall_s": float(wall_s),
+        "ms_per_step": float(1000.0 * float(wall_s) / float(steps)),
+        "ncon_max": int(ncon_max),
+    }

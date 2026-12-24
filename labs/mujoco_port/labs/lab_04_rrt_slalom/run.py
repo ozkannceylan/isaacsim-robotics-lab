@@ -22,7 +22,13 @@ if str(LAB_DIR) not in sys.path:
     sys.path.insert(0, str(LAB_DIR))
 
 from shared.analytical import AnalyticalModel  # noqa: E402
-from shared.lab34_runtime import live_ncon, make_lab34_sim, obstacle_contacts, sim_arm_torques_to_ctrl  # noqa: E402
+from shared.lab34_runtime import (  # noqa: E402
+    live_ncon,
+    make_lab34_sim,
+    obstacle_contacts,
+    sim_arm_torques_to_ctrl,
+    sim_runtime_metrics,
+)
 from shared.planning import (  # noqa: E402
     IK_ERROR_TOL,
     JOINT_LOWER,
@@ -197,6 +203,9 @@ def execute_trajectory(
             from labs.lab_02_ur5e_cube.run import _launch_graphed_step
 
             _launch_graphed_step(sim, ctrl, graph)
+            note_step = getattr(sim, "note_solver_step", None)
+            if callable(note_step):
+                note_step()
     return {
         "time": log_time,
         "q_actual": log_q,
@@ -250,7 +259,9 @@ def run_lab4(
     vel_lim, acc_lim = scaled_limits()
     times, q_traj, qd_traj, _qdd = parameterize_topp_ra(dense, vel_lim, acc_lim, dt=DT)
     sim = make_lab34_sim(bundle, device)
+    wall_t0 = time.perf_counter()
     result = execute_trajectory(sim, analytical, times, q_traj, qd_traj, graphed=graphed)
+    wall_s = time.perf_counter() - wall_t0
     q_actual_arm = result["q_actual"][:, :NUM_ARM_JOINTS]
     rms = float(np.sqrt(np.mean((q_actual_arm - result["q_desired"]) ** 2)))
     final_err = float(np.linalg.norm(q_actual_arm[-1] - configs[-1]))
@@ -282,6 +293,7 @@ def run_lab4(
         "waypoint_clearance_m": wp_clearances.tolist(),
         "goal_err_m": goal_err_m,
         "ncon_max": ncon_max,
+        **sim_runtime_metrics(sim, len(result["ncon"]), wall_s, ncon_max),
         "obstacle_contact_count": obstacle_hit_count,
         "path_smoothness_rad": path_smoothness(np.stack(full_path, axis=0)),
         "visual_classes": list(bundle.visual_classes),

@@ -168,23 +168,35 @@ def arm_torques_to_ctrl(
     mj_data: mujoco.MjData,
     tau: np.ndarray,
     gripper_ctrl: float = GRIPPER_OPEN_CTRL,
+    actuator_length: np.ndarray | None = None,
+    actuator_velocity: np.ndarray | None = None,
 ) -> np.ndarray:
     """Map desired arm torques onto Menagerie position-servo controls.
 
     Matches Lab 3: invert the affine servo with the live
     ``mj_data.actuator_length`` / ``actuator_velocity`` values. After
     ``mj_step`` those fields still hold the previous transmission state, which
-    is the same sample the original controller used.
+    is the same sample the original controller used. CUDA callers may pass the
+    Warp ``actuator_length`` / ``actuator_velocity`` vectors directly.
     """
     tau_arr = np.asarray(tau, dtype=np.float64).reshape(NUM_ARM_JOINTS)
     ctrl = np.zeros(int(mj_model.nu), dtype=np.float64)
+    length_src = mj_data.actuator_length if actuator_length is None else actuator_length
+    velocity_src = mj_data.actuator_velocity if actuator_velocity is None else actuator_velocity
+    length_arr = np.asarray(length_src, dtype=np.float64).reshape(-1)
+    velocity_arr = np.asarray(velocity_src, dtype=np.float64).reshape(-1)
+    if length_arr.size < NUM_ARM_JOINTS or velocity_arr.size < NUM_ARM_JOINTS:
+        raise RuntimeError(
+            "actuator_length/actuator_velocity are shorter than the 6 arm servos: "
+            f"{length_arr.size}/{velocity_arr.size}"
+        )
     for act_id in range(NUM_ARM_JOINTS):
         gain = float(mj_model.actuator_gainprm[act_id, 0])
         bias0 = float(mj_model.actuator_biasprm[act_id, 0])
         bias1 = float(mj_model.actuator_biasprm[act_id, 1])
         bias2 = float(mj_model.actuator_biasprm[act_id, 2])
-        length = float(mj_data.actuator_length[act_id])
-        velocity = float(mj_data.actuator_velocity[act_id])
+        length = float(length_arr[act_id])
+        velocity = float(velocity_arr[act_id])
         ctrl_i = (tau_arr[act_id] - (bias0 + bias1 * length + bias2 * velocity)) / gain
         if mj_model.actuator_ctrllimited[act_id]:
             lo, hi = mj_model.actuator_ctrlrange[act_id]
@@ -198,12 +210,28 @@ def arm_torques_to_ctrl(
     return ctrl
 
 
+def _is_ee_contact_body(name: str | None) -> bool:
+    """Return True for wrist_3_link or a Robotiq body, including Newton labels."""
+    if not name:
+        return False
+    text = str(name)
+    leaf = text.split("/")[-1]
+    if text == "wrist_3_link" or leaf == "wrist_3_link" or "wrist_3_link" in text:
+        return True
+    return text.startswith("2f85_") or leaf.startswith("2f85_") or "2f85_" in text
+
+
 def ee_body_ids(mj_model: mujoco.MjModel) -> list[int]:
-    """Return wrist_3_link and every mounted Robotiq body id."""
+    """Return wrist_3_link and every mounted Robotiq body id.
+
+    Bundle models use short names such as ``wrist_3_link``. Newton solver
+    models prefix those labels, so matching uses the leaf and the ``2f85_``
+    token rather than an exact bundle name.
+    """
     ids: list[int] = []
     for body_id in range(int(mj_model.nbody)):
         name = mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_BODY, body_id)
-        if name == "wrist_3_link" or (name is not None and name.startswith("2f85_")):
+        if _is_ee_contact_body(name):
             ids.append(int(body_id))
     if not ids:
         raise RuntimeError("No EE contact bodies found on the UR5e + Robotiq model")
@@ -235,19 +263,41 @@ def read_contact_force_z(
     """
     total_fz = 0.0
     ncon = int(mj_data.ncon)
+    ngeom = int(mj_model.ngeom)
+    nbody = int(mj_model.nbody)
+    table_gid = int(table_gid)
+    if table_gid < 0 or table_gid >= ngeom:
+        raise RuntimeError(
+            f"table_gid {table_gid} is outside mj_model.ngeom {ngeom}; "
+            "contact ids must come from the same solver model as mj_data.contact"
+        )
     if contact_geoms is not None and len(contact_geoms) != ncon:
         raise RuntimeError(f"contact_geoms length {len(contact_geoms)} != ncon {ncon}")
     ee_set = set(int(v) for v in ee_ids)
+    if any(body_id < 0 or body_id >= nbody for body_id in ee_set):
+        raise RuntimeError(f"ee_ids {sorted(ee_set)} are outside mj_model.nbody {nbody}")
     for i in range(ncon):
         contact = mj_data.contact[i]
         if contact_geoms is None:
             g1, g2 = int(contact.geom1), int(contact.geom2)
         else:
             g1, g2 = int(contact_geoms[i][0]), int(contact_geoms[i][1])
+        if g1 < 0 or g2 < 0 or g1 >= ngeom or g2 >= ngeom:
+            raise RuntimeError(
+                f"contact geom ids ({g1}, {g2}) are outside mj_model.ngeom {ngeom}; "
+                "Warp host geom1/geom2 can be corrupted, so CUDA reads must pass "
+                "contact_geoms from mjw_data.contact.geom in the solver id space"
+            )
+        body1 = int(mj_model.geom_bodyid[g1])
+        body2 = int(mj_model.geom_bodyid[g2])
+        if body1 < 0 or body2 < 0 or body1 >= nbody or body2 >= nbody:
+            raise RuntimeError(
+                f"geom_bodyid ({body1}, {body2}) is outside mj_model.nbody {nbody}"
+            )
         is_ee_table = False
-        if g1 == table_gid and int(mj_model.geom_bodyid[g2]) in ee_set:
+        if g1 == table_gid and body2 in ee_set:
             is_ee_table = True
-        elif g2 == table_gid and int(mj_model.geom_bodyid[g1]) in ee_set:
+        elif g2 == table_gid and body1 in ee_set:
             is_ee_table = True
         if not is_ee_table:
             continue

@@ -34,7 +34,27 @@ Collision truth is the executed MuJoCo geometry. Planning checks robot-obstacle,
 
 Newton loads the cached scene with `builder.add_mjcf(str(bundle.xml_path), ...)`. Collider filters are the collected class names `('2f85_collision', '2f85_pad_box1', '2f85_pad_box2', 'collision', 'eef_collision')`. Visual classes are `('2f85_visual', 'visual')`. Table, floor, and box geoms have no MJCF class, so ViewerGL replay sets `ShapeFlags.VISIBLE`. Overlay origins use `state.body_q + viewer.world_offsets`. Line buffers use `device=viewer.device`. `--device cuda` raises if Warp CUDA is missing.
 
-Newton converts the Robotiq closed loops into extra ball coordinates (`joint_q` length 22 versus MuJoCo `nq=14`). Lab 3/4 therefore read and write the SolverMuJoCo host `qpos` / `qvel`, and reset writes the MuJoCo 14-vector into the Newton hinge prefix.
+Newton converts the Robotiq closed loops into extra ball coordinates (`joint_q` length 22 versus MuJoCo `nq=14`). Lab 3/4 therefore read MuJoCo-ordered state, and reset writes the MuJoCo 14-vector into the Newton hinge prefix.
+
+## CUDA contact ids and host sync
+
+`skip_visual_only_geoms=True` compiles a compact solver model. On the Lab 3 table scene the bundle model has `ngeom=63` with `table_top=58` and `2f85_right_pad1=42`, while `solver.mj_model` and `mjw_model` have `ngeom=29` with `table_top=24` and `2f85_right_pad1=16`. Warp `mjw_data.contact.geom` uses those compact solver ids. Lab 3 therefore resolves `ee_ids` and `table_gid` on `sim.solver.mj_model` (or `sim.model` on the CPU backend). Bundle ids are never compared with solver contacts. Newton body labels are prefixed, so EE matching accepts `wrist_3_link` and `2f85_` inside those labels. `read_contact_force_z` raises if `table_gid` or a contact geom id is outside that model's `ngeom`, or if `geom_bodyid` is outside `nbody`. CUDA force reads use `mjw_data.contact.geom` because `get_data_into` can leave host `geom1`/`geom2` corrupted.
+
+`NewtonFileSim` keeps a per-step `_step_seq`, incremented on `reset()`, `solver_step()`, and after a graphed launch. The synced `(mj_model, mj_data, contact_geoms)` snapshot is cached for that sequence, so `get_data_into` runs at most once per step. CUDA `get_qpos()` / `get_qvel()` read `mjw_data.qpos` / `qvel` with shape `(nworld, nq)` or `(nq,)`. CUDA torque inversion reads `mjw_data.actuator_length` / `actuator_velocity` the same way. `sync_sim_world` checks freshness against `mjw_data.qpos`, not a second host copy. When `live_ncon(sim)==0`, Lab 3 returns `0.0` force and Lab 4 returns no obstacle contacts without calling `get_data_into`. The RTX 4050 probe recorded `ncon_gpu == mj_data.ncon == 1` at first table touch, so a zero `nacon` is treated as free space.
+
+Lab 3 and Lab 4 JSON payloads now include `get_data_into_calls`, `wall_s`, `ms_per_step`, and `ncon_max`. After this change a free-space CUDA step should report `0` syncs, and a contact step should report at most `1`.
+
+`--graphed 1` still captures Lab 2's ping-pong CUDA graphs. Each graphed launch calls `note_solver_step()` so the cache cannot serve a previous step. This VM has no CUDA driver, so SolverMuJoCo + Robotiq closed-loop graph capture was not executed here. If capture raises on the laptop, run `--graphed 0`; the ungraphed path remains the correctness path.
+
+## Fast-move CPU / Newton difference
+
+An RTX 4050 probe started Lab 3 near the table at pinch `z=0.4738`. The approach target starts at `DEFAULT_APPROACH_HEIGHT=0.5908`, so the arm moves quickly upward with no contact. That probe reported max EE difference `52.26 mm`, final `2.49 mm`, and max arm joint difference `0.0597 rad`.
+
+The same 2000-step open-loop approach was rerun on this VM with native MuJoCo CPU versus `newton-cpu`. No table contact occurred. Results: max EE `52.21 mm`, final `2.54 mm`, max arm `q` `0.0596 rad`. The gap is therefore a Newton versus native `mj_step` difference, not a CUDA-only contact-id bug.
+
+Reset does not explain it. After writing the MuJoCo 14-vector into the Newton hinge prefix, `joint_q[:14]` and host `qpos` match the requested pose to about `3e-8`. `newton-cpu` leaves `mjw_data.qpos` unused (`use_mujoco_cpu=True`); CUDA reads `mjw_data` only on the Warp solver.
+
+`spec.attach` still warns: `impratio` parent `1` versus child `10`, keeping parent; `cone` parent `0` versus child `1`, keeping parent. Both the compiled bundle model and `solver.mj_model` keep `impratio=1` and pyramidal cone, so that warning is shared by CPU and Newton and is not by itself the 52 mm peak. Remaining candidates are Newton closed-loop conversion and SolverMuJoCo integration versus native MuJoCo. Physics gains, `F_desired`, and gate tolerances were left unchanged.
 
 ## Laptop commands (RTX 4050)
 
@@ -68,4 +88,4 @@ Measured on the Cloud Agent VM (`solver_mode=mujoco_cpu`, no CUDA driver):
 | Lab 3 line | mean `5.002 N`, in-band `94.32%`, max XY `1.69 mm`, contact `4.823 s`, passed |
 | Lab 4 slalom | RMS `0.00058 rad`, final `0.00015 rad`, min clearance `0.03045 m`, goal `0.00014 m`, obstacle contacts `0`, planning `92.3 s`, duration `67.35 s`, passed |
 
-The original Lab 3 line trace on this VM also reports contact `4.823 s` and in-band `94.32%`. CUDA gates were not run: `--device cuda` raised `CUDA device requested but warp.is_cuda_available() is false`.
+The original Lab 3 line trace on this VM also reports contact `4.823 s` and in-band `94.32%`. CUDA gates were not run: `--device cuda` raised `CUDA device requested but warp.is_cuda_available() is false`. The `@pytest.mark.cuda` Lab 3/4 check is skipped automatically on this VM.
