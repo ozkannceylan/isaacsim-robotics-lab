@@ -265,6 +265,43 @@ def label_matches(candidate: str | None, wanted: str) -> bool:
     return False
 
 
+_NON_ROBOT_GEOM_LEAVES = ("table", "floor", "ground_plane", "obs")
+
+
+def robot_body_matches(candidate: str | None) -> bool:
+    """Return True if a body label belongs to the primitive UR5e chain.
+
+    Newton MuJoCo body names are underscore-joined paths, for example
+    ``ur5e_port_scene_obstacles_worldbody_base_shoulder_upper_arm``.
+    """
+    if not candidate:
+        return False
+    text = str(candidate)
+    for body in ROBOT_BODIES:
+        if label_matches(text, body):
+            return True
+        if text == body or text.endswith("_" + body):
+            return True
+    return False
+
+
+def robot_geom_matches(geom_name: str | None, body_name: str | None) -> bool:
+    """Return True if a geom belongs to a UR5e body and is not scene geometry."""
+    if geom_name:
+        leaf = str(geom_name).split("/")[-1]
+        if leaf == "table_top" or leaf.startswith(_NON_ROBOT_GEOM_LEAVES) or leaf.startswith("obs"):
+            return False
+        for segment in str(geom_name).split("/"):
+            if robot_body_matches(segment):
+                return True
+            for body in ROBOT_BODIES:
+                if segment == f"{body}_geom" or segment.startswith(f"{body}_geom_"):
+                    return True
+        if label_matches(geom_name, "probe_tip") or label_matches(geom_name, "tool0_geom"):
+            return True
+    return robot_body_matches(body_name)
+
+
 def resolve_named_id(mj_model: Any, obj_type: Any, name: str) -> int:
     """Resolve a geom, body, or site id by exact name or unique Newton suffix.
 
@@ -403,15 +440,32 @@ class ForceReading:
     ok: bool
 
 
+def _contact_geom_pair(
+    mj_data: Any,
+    index: int,
+    contact_geoms: list[tuple[int, int]] | None,
+) -> tuple[int, int]:
+    """Return the geom pair for one contact, preferring Warp ids when given."""
+    if contact_geoms is not None:
+        if index >= len(contact_geoms):
+            raise RuntimeError("contact_geoms is shorter than the host contact list")
+        g1, g2 = contact_geoms[index]
+        return int(g1), int(g2)
+    contact = mj_data.contact[index]
+    return int(contact.geom1), int(contact.geom2)
+
+
 def _vertical_force_from_contacts(
     mj_model: Any,
     mj_data: Any,
     probe_id: int,
     table_id: int,
+    contact_geoms: list[tuple[int, int]] | None = None,
 ) -> float:
     """Return signed world-Z force on the probe from probe/table contacts.
 
     Positive means the table pushes the probe upward. The sign is preserved.
+    Speculative contacts with ``dist > 0`` are ignored.
     """
     import mujoco
 
@@ -419,10 +473,15 @@ def _vertical_force_from_contacts(
         raise RuntimeError("Probe and table geom ids must be resolved before reading force")
     total = 0.0
     ncon = int(getattr(mj_data, "ncon", 0))
+    if contact_geoms is not None and len(contact_geoms) != ncon:
+        raise RuntimeError(
+            f"contact_geoms length {len(contact_geoms)} != mj_data.ncon {ncon}"
+        )
     for i in range(ncon):
         contact = mj_data.contact[i]
-        g1 = int(contact.geom1)
-        g2 = int(contact.geom2)
+        if float(contact.dist) > 0.0:
+            continue
+        g1, g2 = _contact_geom_pair(mj_data, i, contact_geoms)
         if {g1, g2} != {probe_id, table_id}:
             continue
         wrench = np.zeros(6, dtype=np.float64)
@@ -440,16 +499,46 @@ def read_cpu_probe_force(
     mj_data: Any,
     probe_geom_name: str = "probe_tip",
     table_geom_name: str = "table_top",
+    contact_geoms: list[tuple[int, int]] | None = None,
 ) -> float:
     """Read signed probe force from one CPU ``MjData``. Missing names raise."""
     import mujoco
 
     probe_id = resolve_named_id(mj_model, mujoco.mjtObj.mjOBJ_GEOM, probe_geom_name)
     table_id = resolve_named_id(mj_model, mujoco.mjtObj.mjOBJ_GEOM, table_geom_name)
-    return _vertical_force_from_contacts(mj_model, mj_data, probe_id, table_id)
+    return _vertical_force_from_contacts(
+        mj_model, mj_data, probe_id, table_id, contact_geoms=contact_geoms
+    )
 
 
-def sync_newton_world(solver: Any, world_id: int, joint_q: np.ndarray) -> Any:
+def warp_contact_geoms(mjw_data: Any, world_id: int, ncon: int) -> list[tuple[int, int]]:
+    """Read exported contact geom pairs for one world from ``mjw_data``.
+
+    ``mujoco_warp.get_data_into`` 4.1.0 can write the wrong ``geom1``/``geom2``
+    into host ``mj_data`` while leaving distance and force intact. The Warp
+    contact arrays keep the true pair ids.
+    """
+    import mujoco_warp
+
+    nacon = min(int(mjw_data.nacon.numpy()[0]), int(mjw_data.naconmax))
+    worldid = np.asarray(mjw_data.contact.worldid.numpy()[:nacon])
+    ctype = np.asarray(mjw_data.contact.type.numpy()[:nacon])
+    exported = int(mujoco_warp.types.ContactType.CONSTRAINT) | int(
+        mujoco_warp.types.ContactType.PASSIVE
+    )
+    mask = (worldid == int(world_id)) & ((ctype & exported) != 0)
+    geoms = np.asarray(mjw_data.contact.geom.numpy()[:nacon])[mask]
+    contact_geoms = [(int(pair[0]), int(pair[1])) for pair in geoms]
+    if len(contact_geoms) != int(ncon):
+        raise RuntimeError(
+            f"Warp contact geom count {len(contact_geoms)} != mj_data.ncon {int(ncon)}"
+        )
+    return contact_geoms
+
+
+def sync_newton_world(
+    solver: Any, world_id: int, joint_q: np.ndarray
+) -> tuple[Any, list[tuple[int, int]] | None]:
     """Copy one Newton world into host ``mj_data`` and verify the pose is fresh.
 
     Args:
@@ -458,7 +547,8 @@ def sync_newton_world(solver: Any, world_id: int, joint_q: np.ndarray) -> Any:
         joint_q: Expected joint positions for that world, shape ``(6,)``.
 
     Returns:
-        The synced host ``mj_data``.
+        ``(mj_data, contact_geoms)``. ``contact_geoms`` is ``None`` on the CPU
+        solver and the true Warp geom pairs on GPU.
     """
     mj_model = getattr(solver, "mj_model", None)
     mj_data = getattr(solver, "mj_data", None)
@@ -466,6 +556,7 @@ def sync_newton_world(solver: Any, world_id: int, joint_q: np.ndarray) -> Any:
     if mj_model is None or mj_data is None:
         raise RuntimeError("Newton solver does not expose mj_model/mj_data")
     use_cpu = bool(getattr(solver, "use_mujoco_cpu", False))
+    contact_geoms: list[tuple[int, int]] | None = None
     if not use_cpu:
         if mjw_data is None:
             raise RuntimeError("GPU SolverMuJoCo is missing mjw_data")
@@ -477,6 +568,7 @@ def sync_newton_world(solver: Any, world_id: int, joint_q: np.ndarray) -> Any:
         if get_data_into is None:
             raise RuntimeError("mujoco_warp.get_data_into is missing")
         get_data_into(mj_data, mj_model, mjw_data, world_id=int(world_id))
+        contact_geoms = warp_contact_geoms(mjw_data, world_id, int(mj_data.ncon))
     q_host = np.asarray(mj_data.qpos[:NUM_JOINTS], dtype=np.float64)
     q_ref = np.asarray(joint_q, dtype=np.float64).reshape(NUM_JOINTS)
     if float(np.max(np.abs(q_host - q_ref))) > 2e-3:
@@ -484,7 +576,7 @@ def sync_newton_world(solver: Any, world_id: int, joint_q: np.ndarray) -> Any:
             "Newton contact data is stale: "
             f"mj_data.qpos={q_host.tolist()} joint_q={q_ref.tolist()}"
         )
-    return mj_data
+    return mj_data, contact_geoms
 
 
 class SimBackend:
@@ -547,7 +639,8 @@ def _robot_and_obstacle_ids(mj_model: Any, require_obstacles: bool) -> tuple[lis
     for gid in range(int(mj_model.ngeom)):
         body_id = int(mj_model.geom_bodyid[gid])
         body_name = mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_BODY, body_id)
-        if any(label_matches(body_name, body) for body in ROBOT_BODIES):
+        geom_name = mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_GEOM, gid)
+        if robot_geom_matches(geom_name, body_name):
             robot_ids.append(gid)
     if not robot_ids:
         raise RuntimeError("No UR5e geoms were found on the MuJoCo model")
@@ -558,11 +651,26 @@ def _robot_and_obstacle_ids(mj_model: Any, require_obstacles: bool) -> tuple[lis
     return robot_ids, obstacle_ids
 
 
-def _count_pair_contacts(mj_data: Any, left: set[int], right: set[int]) -> int:
-    """Count contacts whose geoms touch both sets."""
+def _count_pair_contacts(
+    mj_data: Any,
+    left: set[int],
+    right: set[int],
+    contact_geoms: list[tuple[int, int]] | None = None,
+) -> int:
+    """Count active contacts whose geoms touch both sets.
+
+    Speculative contacts with ``dist > 0`` are ignored. Newton ``geom_gap``
+    can report those before the geoms actually touch.
+    """
     count = 0
-    for i in range(int(mj_data.ncon)):
-        pair = {int(mj_data.contact[i].geom1), int(mj_data.contact[i].geom2)}
+    ncon = int(mj_data.ncon)
+    if contact_geoms is not None and len(contact_geoms) != ncon:
+        raise RuntimeError(f"contact_geoms length {len(contact_geoms)} != mj_data.ncon {ncon}")
+    for i in range(ncon):
+        if float(mj_data.contact[i].dist) > 0.0:
+            continue
+        g1, g2 = _contact_geom_pair(mj_data, i, contact_geoms)
+        pair = {g1, g2}
         if pair & left and pair & right:
             count += 1
     return count
@@ -740,7 +848,21 @@ class NewtonBackend(SimBackend):
         self._stepped = False
         mj_model = getattr(self.solver, "mj_model", None)
         self.sensor_count = int(getattr(mj_model, "nsensor", 0) or 0)
+        # Newton may leave the compiled model at its 0.002 s default. The
+        # control loop uses the MJCF timestep, and each solver.step writes
+        # that same dt back onto the model.
+        self._align_solver_timestep()
         self.reset(default_home_batch(self.num_envs))
+
+    def _align_solver_timestep(self) -> None:
+        """Write the MJCF timestep onto the solver model when it is exposed."""
+        mj_model = getattr(self.solver, "mj_model", None)
+        if mj_model is not None:
+            mj_model.opt.timestep = float(self.dt)
+        mjw_model = getattr(self.solver, "mjw_model", None)
+        timestep = getattr(getattr(mjw_model, "opt", None), "timestep", None)
+        if timestep is not None and hasattr(timestep, "fill_"):
+            timestep.fill_(float(self.dt))
 
     def _eval_fk(self) -> None:
         """Refresh body transforms from the current joint state."""
@@ -790,6 +912,7 @@ class NewtonBackend(SimBackend):
         self.solver.step(self.state_0, self.state_1, self.control, self.contacts, 0.0)
         self.state_0, self.state_1 = self.state_1, self.state_0
         self._eval_fk()
+        self._align_solver_timestep()
 
     def _write_control(self, tau: np.ndarray) -> None:
         """Write torques into ``control.joint_f``. Missing fields raise."""
@@ -851,41 +974,42 @@ class NewtonBackend(SimBackend):
         if len(base_ids) != self.num_envs:
             raise RuntimeError(f"Expected {self.num_envs} base bodies, found {len(base_ids)}")
         ee = np.zeros((self.num_envs, 3), dtype=np.float64)
-        origin = positions[base_ids[0]]
         for env_i, (tool_id, base_id) in enumerate(zip(tool_ids, base_ids)):
-            ee[env_i] = positions[tool_id] - (positions[base_id] - origin)
+            ee[env_i] = positions[tool_id] - positions[base_id]
         return ee
 
     def get_time(self) -> float:
         return float(self._time)
 
     def _for_each_world(self) -> Any:
-        """Yield ``(env_index, mj_model, mj_data)`` after a freshness-checked sync."""
+        """Yield synced world data and the true contact geom pairs."""
         mj_model = getattr(self.solver, "mj_model", None)
         if mj_model is None:
             raise RuntimeError("Newton solver is missing mj_model")
         q = self.get_q()
         for env_i in range(self.num_envs):
-            mj_data = sync_newton_world(self.solver, env_i, q[env_i])
-            yield env_i, mj_model, mj_data
+            mj_data, contact_geoms = sync_newton_world(self.solver, env_i, q[env_i])
+            yield env_i, mj_model, mj_data, contact_geoms
 
     def read_force(self) -> ForceReading:
         forces = np.zeros(self.num_envs, dtype=np.float64)
-        for env_i, mj_model, mj_data in self._for_each_world():
-            forces[env_i] = read_cpu_probe_force(mj_model, mj_data)
+        for env_i, mj_model, mj_data, contact_geoms in self._for_each_world():
+            forces[env_i] = read_cpu_probe_force(mj_model, mj_data, contact_geoms=contact_geoms)
         source = "mj_contactForce" if bool(getattr(self.solver, "use_mujoco_cpu", False)) else "mjw_data"
         return ForceReading(forces, source, True)
 
     def obstacle_contact_count(self) -> int:
         count = 0
-        for _env_i, mj_model, mj_data in self._for_each_world():
+        for _env_i, mj_model, mj_data, contact_geoms in self._for_each_world():
             robot_ids, obstacle_ids = _robot_and_obstacle_ids(mj_model, require_obstacles=True)
-            count += _count_pair_contacts(mj_data, set(robot_ids), set(obstacle_ids))
+            count += _count_pair_contacts(
+                mj_data, set(robot_ids), set(obstacle_ids), contact_geoms=contact_geoms
+            )
         return count
 
     def min_obstacle_clearance(self) -> float:
         min_dist = float("inf")
-        for _env_i, mj_model, mj_data in self._for_each_world():
+        for _env_i, mj_model, mj_data, _contact_geoms in self._for_each_world():
             robot_ids, obstacle_ids = _robot_and_obstacle_ids(mj_model, require_obstacles=True)
             min_dist = min(min_dist, _min_geom_distance(mj_model, mj_data, robot_ids, obstacle_ids))
         if not np.isfinite(min_dist):
@@ -897,7 +1021,7 @@ class NewtonBackend(SimBackend):
 
         table = 0
         floor = 0
-        for _env_i, mj_model, mj_data in self._for_each_world():
+        for _env_i, mj_model, mj_data, contact_geoms in self._for_each_world():
             robot_ids, _obstacle_ids = _robot_and_obstacle_ids(mj_model, require_obstacles=False)
             table_ids: set[int] = set()
             try:
@@ -909,8 +1033,12 @@ class NewtonBackend(SimBackend):
                 for gid in range(int(mj_model.ngeom))
                 if int(mj_model.geom_type[gid]) == int(mujoco.mjtGeom.mjGEOM_PLANE)
             }
-            table += _count_pair_contacts(mj_data, set(robot_ids), table_ids)
-            floor += _count_pair_contacts(mj_data, set(robot_ids), floor_ids)
+            table += _count_pair_contacts(
+                mj_data, set(robot_ids), table_ids, contact_geoms=contact_geoms
+            )
+            floor += _count_pair_contacts(
+                mj_data, set(robot_ids), floor_ids, contact_geoms=contact_geoms
+            )
         return {"table": table, "floor": floor}
 
     def newton_handles(self) -> tuple[Any, Any, Any] | None:

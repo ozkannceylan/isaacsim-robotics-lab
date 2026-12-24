@@ -14,7 +14,8 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from benchmark import serialize_results  # noqa: E402
-from capture import draw_hud_overlay, warp_frame_to_rgb  # noqa: E402
+from capture import draw_hud_overlay, grid_camera_pose, warp_frame_to_rgb  # noqa: E402
+from runtime import DEFAULT_SPACING  # noqa: E402
 from demo_cube_draw import (  # noqa: E402
     CUBE_EDGES,
     CUBE_SIDE,
@@ -94,6 +95,12 @@ def test_obstacle_slalom_clearance_gate() -> None:
     assert metrics["joint_tracking_rms_rad"] < 0.05
     assert metrics["table_contact_count"] == 0
     assert metrics["floor_contact_count"] == 0
+
+
+def test_centered_n16_camera_covers_replicate_span() -> None:
+    """Fallback framing covers the centered N=16 span from -2.1 m to 2.1 m."""
+    cam_pos, _pitch, _yaw = grid_camera_pose(16, DEFAULT_SPACING)
+    assert float(np.linalg.norm(cam_pos[:2])) > 2.1
 
 
 def test_hud_overlay_and_frame_conversion() -> None:

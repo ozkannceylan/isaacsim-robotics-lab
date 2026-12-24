@@ -124,7 +124,8 @@ def camera_from_points(points: np.ndarray) -> tuple[np.ndarray, float, float]:
     maxs = pts.max(axis=0)
     center = 0.5 * (mins + maxs)
     extent = float(max(np.max(maxs - mins), 0.9))
-    dist = 1.35 * extent + 0.8
+    # 1.55 leaves margin around a centered 4x4 grid whose bases span 4.2 m.
+    dist = 1.55 * extent + 1.0
     pos = center + np.array([0.72 * dist, -0.78 * dist, 0.48 * dist], dtype=np.float64)
     look = center - pos
     yaw = float(np.degrees(np.arctan2(look[1], look[0])))
@@ -160,11 +161,14 @@ def grid_camera_pose(
     """
     cols = int(np.ceil(np.sqrt(max(num_envs, 1))))
     rows = int(np.ceil(max(num_envs, 1) / cols))
+    # Newton replicate centers the grid, so N=16 at 1.4 m spans [-2.1, 2.1].
     corners = []
     for row in range(rows):
         for col in range(cols):
-            corners.append([col * spacing[0], row * spacing[1], look_z])
-            corners.append([col * spacing[0] + 0.7, row * spacing[1], look_z + 0.4])
+            x = (col - 0.5 * (cols - 1)) * spacing[0]
+            y = (row - 0.5 * (rows - 1)) * spacing[1]
+            corners.append([x - 0.7, y - 0.7, look_z - 0.2])
+            corners.append([x + 0.7, y + 0.7, look_z + 0.6])
     return camera_from_points(np.asarray(corners, dtype=np.float64))
 
 

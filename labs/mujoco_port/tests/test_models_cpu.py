@@ -17,12 +17,17 @@ if str(SRC_DIR) not in sys.path:
 from runtime import (  # noqa: E402
     MODELS_DIR,
     MujocoCpuBackend,
+    _count_pair_contacts,
+    _vertical_force_from_contacts,
     label_matches,
     make_backend,
     parse_mjcf_option,
     resolve_backend,
     resolve_device,
     resolve_mjcf_with_includes,
+    resolve_named_id,
+    robot_body_matches,
+    robot_geom_matches,
 )
 
 
@@ -122,6 +127,64 @@ def test_free_space_self_contacts_are_excluded() -> None:
     for q in joints:
         backend.reset(q)
         assert backend.datas[0].ncon == 0
+
+
+def test_newton_underscore_body_and_slash_geom_names() -> None:
+    """Live Newton 1.9 body names use underscores; geom names use slash paths."""
+    body = "ur5e_port_scene_obstacles_worldbody_base_shoulder_upper_arm"
+    assert robot_body_matches(body)
+    assert robot_body_matches("ur5e_port_scene_table_worldbody_base")
+    assert not robot_body_matches("ur5e_port_scene_obstacles_worldbody_table")
+    assert not robot_body_matches("ground_plane")
+    robot_geom = "ur5e_port_scene_obstacles/worldbody/base/shoulder/shoulder_geom_10"
+    assert robot_geom_matches(robot_geom, body)
+    assert robot_geom_matches(
+        "ur5e_port_scene_table/worldbody/base/shoulder/upper_arm/forearm/wrist_1/wrist_2/wrist_3/tool0/probe_tip_13",
+        "ur5e_port_scene_table_worldbody_base_shoulder_upper_arm_forearm_wrist_1_wrist_2_wrist_3_tool0",
+    )
+    assert not robot_geom_matches(
+        "ur5e_port_scene_obstacles/worldbody/obstacle_1/obs1_5",
+        "ur5e_port_scene_obstacles_worldbody_obstacle_1",
+    )
+    assert not robot_geom_matches(
+        "ur5e_port_scene_table/worldbody/table/table_top_4",
+        "ur5e_port_scene_table_worldbody_table",
+    )
+    assert not robot_geom_matches("ground_plane_15", "ground_plane")
+
+
+def test_contact_geoms_override_corrupted_host_ids() -> None:
+    """Warp geom pairs win over corrupted host ``contact.geom1/geom2`` values."""
+    from kinematics import Q_HOME, home_rotation, solve_ik
+
+    backend = MujocoCpuBackend(MODELS_DIR / "scene_table.xml", num_envs=1, add_ground=True)
+    q, ok, _err = solve_ik(
+        np.array([0.40, -0.12, 0.175]),
+        q_init=Q_HOME,
+        rot_des=home_rotation(),
+        max_iter=120,
+    )
+    assert ok
+    backend.reset(q)
+    data = backend.datas[0]
+    assert data.ncon >= 1
+    probe_id = resolve_named_id(backend.model, mujoco.mjtObj.mjOBJ_GEOM, "probe_tip")
+    table_id = resolve_named_id(backend.model, mujoco.mjtObj.mjOBJ_GEOM, "table_top")
+    true_pairs = [(int(data.contact[i].geom1), int(data.contact[i].geom2)) for i in range(data.ncon)]
+    expected = _vertical_force_from_contacts(backend.model, data, probe_id, table_id)
+    assert expected > 1.0
+    pair_count = _count_pair_contacts(data, {probe_id}, {table_id})
+    assert pair_count >= 1
+    for i in range(data.ncon):
+        data.contact[i].geom1 = 0
+        data.contact[i].geom2 = 1
+    assert _vertical_force_from_contacts(backend.model, data, probe_id, table_id) == 0.0
+    assert _count_pair_contacts(data, {probe_id}, {table_id}) == 0
+    restored = _vertical_force_from_contacts(
+        backend.model, data, probe_id, table_id, contact_geoms=true_pairs
+    )
+    assert abs(restored - expected) < 1e-9
+    assert _count_pair_contacts(data, {probe_id}, {table_id}, contact_geoms=true_pairs) == pair_count
 
 
 def test_newton_label_suffix_matching() -> None:

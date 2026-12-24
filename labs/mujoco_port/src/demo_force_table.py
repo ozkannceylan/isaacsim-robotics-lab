@@ -78,8 +78,11 @@ def run_force_table(
     fps: int = 30,
     metrics_out: Path | None = None,
     overwrite: bool = False,
+    trace_duration_s: float = TRACE_DURATION_S,
 ) -> dict:
     """Approach the table, regulate 5 N, and sweep a straight XY line."""
+    if trace_duration_s <= 0.0:
+        raise ValueError(f"trace_duration_s must be positive, got {trace_duration_s}")
     resolved_backend = resolve_backend(backend)
     resolved_device = resolve_device(device)
     sim = make_backend(
@@ -164,9 +167,9 @@ def run_force_table(
                 else:
                     if not np.isfinite(trace_start[env_i]):
                         trace_start[env_i] = t
-                    u = float(np.clip((t - trace_start[env_i]) / TRACE_DURATION_S, 0.0, 1.0))
+                    u = float(np.clip((t - trace_start[env_i]) / trace_duration_s, 0.0, 1.0))
                     s = 10.0 * u**3 - 15.0 * u**4 + 6.0 * u**5
-                    ds = (30.0 * u**2 - 60.0 * u**3 + 30.0 * u**4) / TRACE_DURATION_S
+                    ds = (30.0 * u**2 - 60.0 * u**3 + 30.0 * u**4) / trace_duration_s
                     y_des = float((1.0 - s) * XY_START[1] + s * XY_END[1])
                     y_dot = float(ds * (XY_END[1] - XY_START[1]))
                     phase[step, env_i] = 2 if u < 1.0 else 3
@@ -243,6 +246,7 @@ def run_force_table(
         "contact_established": bool(np.all(contact)),
         "force_source": sim.read_force().source,
         "sensor_count": int(getattr(sim, "sensor_count", getattr(getattr(sim, "model", None), "nsensor", 0))),
+        "trace_duration_s": float(trace_duration_s),
     }
     write_metrics(metrics, metrics_out)
     return metrics
@@ -262,6 +266,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--metrics-out", type=Path, default=None)
     parser.add_argument("--no-render", action="store_true", help="Skip ViewerGL capture.")
     parser.add_argument("--overwrite", action="store_true", help="Replace existing frame PNGs.")
+    parser.add_argument(
+        "--trace-duration-s",
+        type=float,
+        default=TRACE_DURATION_S,
+        help="Y-sweep duration in seconds. Default 20 keeps the raw 5 N gate.",
+    )
     return parser
 
 
@@ -280,6 +290,7 @@ def main(argv: list[str] | None = None) -> dict:
         fps=args.fps,
         metrics_out=args.metrics_out,
         overwrite=args.overwrite,
+        trace_duration_s=args.trace_duration_s,
     )
 
 
