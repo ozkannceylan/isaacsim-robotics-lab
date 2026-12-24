@@ -83,3 +83,59 @@
 - **Root cause:** `_show_scene_shapes()` set `ShapeFlags.VISIBLE` on every shape, including robot collision meshes that sit on the visual meshes.
 - **Fix:** Use `shape_label` to show `*_visual` meshes and unclassed table / floor / `box_` geoms only. Leave robot collision shapes hidden.
 - **Takeaway:** Unclassed scene geoms need visibility. Robot colliders do not.
+
+## L-013: `spec.attach` drops Robotiq elliptic cone and impratio
+
+- **Symptom:** Lab 5 attach warned `impratio: parent 1 vs child 10, cone: parent 0 vs child 1` and kept the parent values.
+- **Root cause:** Menagerie UR5e defaults are a pyramidal cone and `impratio=1`. The 2F-85 child asks for an elliptic cone and `impratio=10`. Attach keeps the parent.
+- **Fix:** Write elliptic cone and `impratio=10` on the parent spec before attach, then raise pad friction to `1.5` and `condim=4`. CPU friction lift held the 40 mm cube.
+- **Takeaway:** Inspect compiled `opt.impratio` and `opt.cone` after every gripper attach. Do not assume the child contact options survived.
+
+## L-014: Lab 5 IK seeds from Q_HOME can miss the B-side branch
+
+- **Symptom:** A swing seed from pregrasp reached the Box B preplace pose, but unnamed arm collision geoms sat 36-40 mm inside `table_top`.
+- **Root cause:** DLS IK is obstacle-blind. The first converged family put the upper arm through the table.
+- **Fix:** Validate every Lab 5 IK solution with the same parked-cube collision checker that RRT* uses, and keep fallback seeds plus random restarts.
+- **Takeaway:** A reachable pinch pose is not a planning goal until the whole arm is collision-free.
+
+## L-015: Dual-arm weld carry needs the live relative pose
+
+- **Symptom:** Source Lab 6 launched the box when welds were activated with compiled `eq_data`.
+- **Root cause:** Weld constraints lock the relative pose stored at compile time, not the pose at grasp.
+- **Fix:** Write current wrist-to-box relative position and quaternion into `eq_data` before setting `eq_active=1`. CPU M4 lifted `14.1 cm` and carried `21.7 cm` in `+Y`.
+- **Takeaway:** Never activate a runtime weld with the compile-time relative pose.
+
+## L-016: Free-joint reset must convert MuJoCo and Newton quaternions
+
+- **Symptom:** Lab 5 and Lab 6 scenes add a cube or box free joint. Writing MuJoCo `qpos` straight into Newton `joint_q` would swap quaternion order.
+- **Root cause:** MuJoCo stores free-joint quaternions as `wxyz`. Newton stores `xyzw`.
+- **Fix:** `NewtonFileSim.reset` converts through `shared/floating_base.py`. Labs 3-4 have no free joint, so the conversion is the identity.
+- **Takeaway:** Any Newton reset that writes a free body must convert quaternion order and angular-velocity frame.
+
+## L-017: Dual-arm Newton qpos order is left, box, then right
+
+- **Symptom:** Lab 6 Newton reset left the box at `x=0` and folded the right wrist into the floor.
+- **Root cause:** The bundle model stores `qpos` as left arm, right arm, then box. SolverMuJoCo stores left arm, box free joint, then right arm. Writing the bundle vector into `joint_q[:nq]` mixed those blocks. Solver equality names are also empty, so `left_grasp` lookup failed.
+- **Fix:** Map joints by name on reset, `get_qpos`, and `get_qvel`. Resolve unnamed solver welds by the wrist-box body pair.
+- **Takeaway:** Never assume Newton or solver coordinate order matches the compiled bundle, especially with two arms and a free body.
+
+## L-018: NewtonFileSim must keep the MJCF timestep
+
+- **Symptom:** Lab 6 Newton CPU M1 missed the `0.001 rad` gate. Wrist joints froze on every other step when the servo inversion used `actuator_velocity`.
+- **Root cause:** SolverMuJoCo compiles at the Newton default `0.002 s`. `NewtonFileSim` copied that solver timestep instead of the bundle `0.001 s`. At `0.002 s`, the lagged `actuator_velocity` sample made the dual-arm step alternate between motion and a frozen state.
+- **Fix:** Take `dt` from `bundle.mj_model.opt.timestep` and write it onto the solver model, matching the Lab 1/2 runtime.
+- **Takeaway:** Never trust the compiled Newton solver timestep. Align it to the MJCF before the first reset.
+
+## L-019: Compact solver geom names can carry a Newton index suffix
+
+- **Symptom:** RTX 4050 `test_lab5_compact_ids_and_contact_sync` failed with `solver geom 'box_geom' was not found`. Lab 5 CUDA cycle itself passed.
+- **Root cause:** Newton 1.9 `SolverMuJoCo` appends `_<orig_geom_index>` to compact geom names, for example `box_geom_64`. The CUDA test matched only an unsuffixed leaf.
+- **Fix:** Match leaf token with optional `_\d+` suffix in `_solver_geom_id`, body lookup, and equality lookup. Lab 5 contact checks already accept `box_geom` as a substring.
+- **Takeaway:** Compact solver names are not the bundle names. Accept Newton prefixes and the trailing index suffix.
+
+## L-020: CUDA weld updates must reach Warp device arrays
+
+- **Symptom:** RTX 4050 Lab 6 M4/M5 lifted the box, then the box slipped and tumbled when the `+Y` carry started. Host `eq_active` was true while Warp `eq_active` stayed false.
+- **Root cause:** `set_weld_relpose` and `set_weld_active` wrote only host `eq_data` / `eq_active`. Warp simulation reads `mjw_model.eq_data` and `mjw_data.eq_active`. The next `get_data_into` copied the stale device flags back onto the host.
+- **Fix:** On non-CPU backends, assign the updated solver weld row and flag into the existing Warp arrays in place. Keep the captured CUDA graph unless the device pointer changes. Index with the solver weld id, not the bundle id.
+- **Takeaway:** A host equality write is not a CUDA weld update until the Warp arrays used by the solver change.

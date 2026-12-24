@@ -157,6 +157,33 @@ def _robot_root_body_id(model: mujoco.MjModel, preferred: tuple[str, ...]) -> in
     raise RuntimeError("Scene has no robot root body")
 
 
+def _prefer_robotiq_contact(spec: mujoco.MjSpec) -> None:
+    """Keep Robotiq elliptic cone / impratio after ``spec.attach``.
+
+    Menagerie UR5e defaults are ``impratio=1`` and a pyramidal cone. The 2F-85
+    child asks for ``impratio=10`` and an elliptic cone. ``attach`` keeps the
+    parent values, which weakens friction grasping. Lab 5 therefore writes the
+    child contact options onto the compiled scene.
+    """
+    spec.option.impratio = 10.0
+    spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
+
+
+def _raise_robotiq_pad_friction(spec: mujoco.MjSpec) -> None:
+    """Match Lab 5 pad friction ``1.5`` and ``condim=4`` on the 2F-85 pads."""
+
+    def walk(body: mujoco.MjsBody) -> None:
+        for geom in body.geoms:
+            name = geom.name or ""
+            if "pad" in name:
+                geom.friction = [1.5, 0.005, 0.0001]
+                geom.condim = 4
+        for child in body.bodies:
+            walk(child)
+
+    walk(spec.worldbody)
+
+
 def export_spec_to_xml(
     spec: mujoco.MjSpec,
     cache_key: str,
@@ -179,7 +206,7 @@ def export_spec_to_xml(
         mj_model=model,
         visual_classes=visual_classes,
         collider_classes=collider_classes,
-        robot_root_body_id=_robot_root_body_id(model, ("base", "pelvis")),
+        robot_root_body_id=_robot_root_body_id(model, ("base", "left_base", "pelvis")),
         njmax=njmax,
         nconmax=nconmax,
     )
@@ -344,3 +371,220 @@ def build_ur5e_robotiq_scene(
             grip_xml.parent / "assets",
         ],
     )
+
+
+# Lab 5 scene constants from mujoco-robotics-lab lab5_common / scene_grasp.xml.
+LAB5_TABLE_POS = np.array([0.45, 0.0, 0.300], dtype=np.float64)
+LAB5_TABLE_SIZE = np.array([0.35, 0.45, 0.015], dtype=np.float64)
+LAB5_TABLE_TOP_Z = float(LAB5_TABLE_POS[2] + LAB5_TABLE_SIZE[2])
+LAB5_BOX_HALF = 0.020
+LAB5_BOX_MASS = 0.15
+LAB5_BOX_A_POS = np.array([0.35, 0.20, LAB5_TABLE_TOP_Z + LAB5_BOX_HALF], dtype=np.float64)
+LAB5_BOX_B_POS = np.array([0.35, -0.20, LAB5_TABLE_TOP_Z + LAB5_BOX_HALF], dtype=np.float64)
+
+# Lab 6 scene constants from mujoco-robotics-lab lab6_common / scene_dual.xml.
+LAB6_LEFT_BASE = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+LAB6_RIGHT_BASE = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+LAB6_TABLE_POS = np.array([0.5, 0.0, 0.15], dtype=np.float64)
+LAB6_TABLE_SIZE = np.array([0.20, 0.30, 0.02], dtype=np.float64)
+LAB6_TABLE_SURFACE_Z = float(LAB6_TABLE_POS[2] + LAB6_TABLE_SIZE[2])
+LAB6_BOX_HALF = np.array([0.15, 0.075, 0.075], dtype=np.float64)
+LAB6_BOX_INIT_POS = np.array(
+    [0.5, 0.0, LAB6_TABLE_SURFACE_Z + float(LAB6_BOX_HALF[2])],
+    dtype=np.float64,
+)
+LAB6_BOX_DENSITY = 296.0
+
+
+def _add_lab5_table(spec: mujoco.MjSpec) -> None:
+    """Add the Lab 5 table: centre ``[0.45, 0, 0.300]``, half-size ``[0.35, 0.45, 0.015]``."""
+    table = spec.worldbody.add_body()
+    table.name = "table"
+    table.pos = LAB5_TABLE_POS.tolist()
+    top = table.add_geom()
+    top.name = "table_top"
+    top.type = mujoco.mjtGeom.mjGEOM_BOX
+    top.size = LAB5_TABLE_SIZE.tolist()
+    top.rgba = [0.75, 0.60, 0.40, 1.0]
+    top.friction = [0.8, 0.005, 0.0001]
+    leg_half = [0.025, 0.025, 0.300]
+    leg_offsets = (
+        (-0.30, 0.40, -0.300),
+        (-0.30, -0.40, -0.300),
+        (0.30, 0.40, -0.300),
+        (0.30, -0.40, -0.300),
+    )
+    for i, (lx, ly, lz) in enumerate(leg_offsets):
+        leg = table.add_geom()
+        leg.name = f"table_leg_{i}"
+        leg.type = mujoco.mjtGeom.mjGEOM_BOX
+        leg.size = leg_half
+        leg.pos = [lx, ly, lz]
+        leg.rgba = [0.60, 0.50, 0.30, 1.0]
+
+
+def build_lab5_grasp_scene(menagerie_dir: Path | None = None) -> SceneBundle:
+    """Build Lab 5 Menagerie UR5e + Robotiq with the source grasp table and cube.
+
+    Scene geometry matches ``scene_grasp.xml``: table surface ``z=0.315``,
+    40 mm cube mass ``0.15`` at ``BOX_A``, visual target pad at ``BOX_B``.
+    The custom Lab 5 jaw is replaced by Menagerie Robotiq 2F-85. After attach
+    the scene keeps the Robotiq elliptic cone and ``impratio=10``.
+    """
+    root = globals()["menagerie_dir"](menagerie_dir)
+    ur5e_xml = root / "universal_robots_ur5e" / "ur5e.xml"
+    grip_xml = root / "robotiq_2f85" / "2f85.xml"
+    if not ur5e_xml.is_file() or not grip_xml.is_file():
+        raise FileNotFoundError(
+            "Menagerie UR5e or Robotiq 2F-85 XML is missing. Run tools/setup_menagerie.py first."
+        )
+    spec = mujoco.MjSpec.from_file(str(ur5e_xml))
+    gripper = mujoco.MjSpec.from_file(str(grip_xml))
+    attach_site = next(site for site in spec.sites if site.name == "attachment_site")
+    spec.option.timestep = LAB34_DT
+    spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
+    _prefer_robotiq_contact(spec)
+    spec.attach(gripper, prefix="2f85_", site=attach_site)
+    _raise_robotiq_pad_friction(spec)
+    _add_lab3_floor(spec)
+    _add_lab5_table(spec)
+    box = spec.worldbody.add_body()
+    box.name = "grasp_box"
+    box.pos = LAB5_BOX_A_POS.tolist()
+    free = box.add_freejoint()
+    free.name = "box_joint"
+    geom = box.add_geom()
+    geom.name = "box_geom"
+    geom.type = mujoco.mjtGeom.mjGEOM_BOX
+    geom.size = [LAB5_BOX_HALF, LAB5_BOX_HALF, LAB5_BOX_HALF]
+    geom.mass = LAB5_BOX_MASS
+    geom.friction = [1.5, 0.005, 0.0001]
+    geom.solimp = [0.99, 0.99, 0.001, 0.5, 2.0]
+    geom.solref = [0.002, 1.0]
+    geom.condim = 4
+    geom.rgba = [0.85, 0.30, 0.10, 1.0]
+    pad = spec.worldbody.add_body()
+    pad.name = "target_pad"
+    pad.pos = [float(LAB5_BOX_B_POS[0]), float(LAB5_BOX_B_POS[1]), 0.316]
+    marker = pad.add_geom()
+    marker.name = "target_geom"
+    marker.type = mujoco.mjtGeom.mjGEOM_BOX
+    marker.size = [0.025, 0.025, 0.001]
+    marker.rgba = [0.10, 0.80, 0.20, 0.5]
+    marker.contype = 0
+    marker.conaffinity = 0
+    return export_spec_to_xml(
+        spec,
+        "lab5_grasp",
+        asset_roots=[
+            ur5e_xml.parent,
+            ur5e_xml.parent / "assets",
+            grip_xml.parent,
+            grip_xml.parent / "assets",
+        ],
+    )
+
+
+def _add_lab6_ee_sites(spec: mujoco.MjSpec) -> None:
+    """Add source Lab 6 EE sites: ``pos=0 0.1 0``, ``quat=0.7071 -0.7071 0 0``."""
+    wanted = {
+        "left_wrist_3_link": "left_ee_site",
+        "right_wrist_3_link": "right_ee_site",
+    }
+    found: set[str] = set()
+
+    def walk(body: mujoco.MjsBody) -> None:
+        name = body.name or ""
+        if name in wanted:
+            site = body.add_site()
+            site.name = wanted[name]
+            site.pos = [0.0, 0.1, 0.0]
+            site.quat = [0.7071, -0.7071, 0.0, 0.0]
+            site.size = [0.012, 0.012, 0.012]
+            found.add(name)
+        for child in body.bodies:
+            walk(child)
+
+    walk(spec.worldbody)
+    missing = set(wanted) - found
+    if missing:
+        raise RuntimeError(f"Dual-arm scene is missing wrist bodies: {sorted(missing)}")
+
+
+def build_lab6_dual_scene(menagerie_dir: Path | None = None) -> SceneBundle:
+    """Build the Lab 6 dual Menagerie UR5e scene with the source table and box.
+
+    Both bases keep the Menagerie orientation. Left base is the origin, right
+    base is ``[1, 0, 0]``. The source lab has no Robotiq grippers; cooperative
+    carry uses weld constraints, matching ``scene_dual.xml``.
+    """
+    root = globals()["menagerie_dir"](menagerie_dir)
+    ur5e_xml = root / "universal_robots_ur5e" / "ur5e.xml"
+    if not ur5e_xml.is_file():
+        raise FileNotFoundError(
+            f"Menagerie UR5e XML not found at {ur5e_xml}. Run tools/setup_menagerie.py first."
+        )
+    spec = mujoco.MjSpec()
+    spec.option.timestep = LAB34_DT
+    spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
+    left = mujoco.MjSpec.from_file(str(ur5e_xml))
+    right = mujoco.MjSpec.from_file(str(ur5e_xml))
+    left_frame = spec.worldbody.add_frame()
+    left_frame.pos = LAB6_LEFT_BASE.tolist()
+    right_frame = spec.worldbody.add_frame()
+    right_frame.pos = LAB6_RIGHT_BASE.tolist()
+    spec.attach(left, prefix="left_", frame=left_frame)
+    spec.attach(right, prefix="right_", frame=right_frame)
+    _add_lab6_ee_sites(spec)
+    floor = spec.worldbody.add_geom()
+    floor.name = "floor"
+    floor.type = mujoco.mjtGeom.mjGEOM_PLANE
+    floor.size = [0.0, 0.0, 0.05]
+    floor.rgba = [0.78, 0.78, 0.78, 1.0]
+    table = spec.worldbody.add_body()
+    table.name = "table"
+    table.pos = LAB6_TABLE_POS.tolist()
+    top = table.add_geom()
+    top.name = "table_top"
+    top.type = mujoco.mjtGeom.mjGEOM_BOX
+    top.size = LAB6_TABLE_SIZE.tolist()
+    top.friction = [0.8, 0.005, 0.0001]
+    top.rgba = [0.55, 0.35, 0.20, 1.0]
+    for i, (lx, ly) in enumerate(((-0.16, -0.26), (0.16, -0.26), (-0.16, 0.26), (0.16, 0.26))):
+        leg = table.add_geom()
+        leg.name = f"table_leg_{i}"
+        leg.type = mujoco.mjtGeom.mjGEOM_CYLINDER
+        leg.size = [0.025, 0.065, 0.0]
+        leg.pos = [lx, ly, -0.085]
+        leg.rgba = [0.30, 0.30, 0.30, 1.0]
+        leg.contype = 0
+        leg.conaffinity = 0
+    box = spec.worldbody.add_body()
+    box.name = "box"
+    box.pos = LAB6_BOX_INIT_POS.tolist()
+    free = box.add_freejoint()
+    free.name = "box_freejoint"
+    geom = box.add_geom()
+    geom.name = "box_geom"
+    geom.type = mujoco.mjtGeom.mjGEOM_BOX
+    geom.size = LAB6_BOX_HALF.tolist()
+    geom.density = LAB6_BOX_DENSITY
+    geom.friction = [2.0, 0.01, 0.001]
+    geom.solref = [0.01, 1.0]
+    geom.solimp = [0.95, 0.99, 0.001, 0.5, 2.0]
+    geom.condim = 4
+    geom.rgba = [0.90, 0.70, 0.20, 1.0]
+    for name, body1 in (("left_grasp", "left_wrist_3_link"), ("right_grasp", "right_wrist_3_link")):
+        weld = spec.add_equality()
+        weld.name = name
+        weld.type = mujoco.mjtEq.mjEQ_WELD
+        weld.objtype = mujoco.mjtObj.mjOBJ_BODY
+        weld.name1 = body1
+        weld.name2 = "box"
+        weld.active = False
+    bundle = export_spec_to_xml(
+        spec,
+        "lab6_dual",
+        asset_roots=[ur5e_xml.parent, ur5e_xml.parent / "assets"],
+    )
+    return bundle

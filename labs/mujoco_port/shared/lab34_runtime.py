@@ -6,9 +6,120 @@ from typing import Any
 
 import numpy as np
 
+from shared.floating_base import _joint_nq_nv, mujoco_to_newton_qpos, mujoco_to_newton_qvel
 from shared.robotiq import GRIPPER_OPEN_CTRL, add_bundle_mjcf, arm_torques_to_ctrl, newton_collider_classes
 from shared.runtime import CpuMuJoCoSim, NewtonSim, mjw_numpy_vector, require_cuda
 from shared.scenes import SceneBundle
+
+
+def _joint_name_matches(candidate: str | None, wanted: str) -> bool:
+    """Return True if a Newton or solver joint label refers to ``wanted``."""
+    if not candidate:
+        return False
+    text = str(candidate)
+    leaf = text.split("/")[-1]
+    return leaf == wanted or text == wanted or leaf.endswith("_" + wanted) or text.endswith("_" + wanted)
+
+
+def _unique_joint_index(names: list[str], wanted: str) -> int:
+    """Return the unique joint index whose label matches ``wanted``."""
+    matches = [index for index, name in enumerate(names) if _joint_name_matches(name, wanted)]
+    if len(matches) == 1:
+        return matches[0]
+    raise RuntimeError(f"Joint {wanted!r} matched {matches} in {names}")
+
+
+def solver_qpos_to_bundle(bundle_model: Any, solver_model: Any, solver_qpos: np.ndarray) -> np.ndarray:
+    """Reorder solver ``qpos`` into the bundle MuJoCo joint order."""
+    import mujoco
+
+    out = np.zeros(int(bundle_model.nq), dtype=np.float64)
+    solver_names = [
+        mujoco.mj_id2name(solver_model, mujoco.mjtObj.mjOBJ_JOINT, index) or ""
+        for index in range(int(solver_model.njnt))
+    ]
+    src = np.asarray(solver_qpos, dtype=np.float64).reshape(-1)
+    for joint_id in range(int(bundle_model.njnt)):
+        name = mujoco.mj_id2name(bundle_model, mujoco.mjtObj.mjOBJ_JOINT, joint_id) or ""
+        nq, _nv = _joint_nq_nv(int(bundle_model.jnt_type[joint_id]))
+        src_id = _unique_joint_index(solver_names, name)
+        src_nq, _src_nv = _joint_nq_nv(int(solver_model.jnt_type[src_id]))
+        if src_nq != nq:
+            raise RuntimeError(f"Joint {name!r} nq mismatch: solver {src_nq} vs bundle {nq}")
+        dst = int(bundle_model.jnt_qposadr[joint_id])
+        adr = int(solver_model.jnt_qposadr[src_id])
+        out[dst : dst + nq] = src[adr : adr + nq]
+    return out
+
+
+def solver_qvel_to_bundle(bundle_model: Any, solver_model: Any, solver_qvel: np.ndarray) -> np.ndarray:
+    """Reorder solver ``qvel`` into the bundle MuJoCo joint order."""
+    import mujoco
+
+    out = np.zeros(int(bundle_model.nv), dtype=np.float64)
+    solver_names = [
+        mujoco.mj_id2name(solver_model, mujoco.mjtObj.mjOBJ_JOINT, index) or ""
+        for index in range(int(solver_model.njnt))
+    ]
+    src = np.asarray(solver_qvel, dtype=np.float64).reshape(-1)
+    for joint_id in range(int(bundle_model.njnt)):
+        name = mujoco.mj_id2name(bundle_model, mujoco.mjtObj.mjOBJ_JOINT, joint_id) or ""
+        _nq, nv = _joint_nq_nv(int(bundle_model.jnt_type[joint_id]))
+        src_id = _unique_joint_index(solver_names, name)
+        dst = int(bundle_model.jnt_dofadr[joint_id])
+        adr = int(solver_model.jnt_dofadr[src_id])
+        out[dst : dst + nv] = src[adr : adr + nv]
+    return out
+
+
+def bundle_qpos_to_newton(bundle_model: Any, newton_model: Any, bundle_qpos_newton: np.ndarray, joint_q: np.ndarray) -> np.ndarray:
+    """Write bundle-ordered Newton ``qpos`` into the live Newton ``joint_q`` layout."""
+    labels = [str(label) for label in list(newton_model.joint_label)]
+    starts = np.asarray(
+        newton_model.joint_q_start.numpy() if hasattr(newton_model.joint_q_start, "numpy") else newton_model.joint_q_start,
+        dtype=np.int32,
+    ).reshape(-1)
+    coord_count = int(getattr(newton_model, "joint_coord_count", joint_q.size))
+    out = np.asarray(joint_q, dtype=np.float32).reshape(-1).copy()
+    src = np.asarray(bundle_qpos_newton, dtype=np.float64).reshape(-1)
+    import mujoco
+
+    for joint_id in range(int(bundle_model.njnt)):
+        name = mujoco.mj_id2name(bundle_model, mujoco.mjtObj.mjOBJ_JOINT, joint_id) or ""
+        nq, _nv = _joint_nq_nv(int(bundle_model.jnt_type[joint_id]))
+        newton_id = _unique_joint_index(labels, name)
+        adr = int(starts[newton_id])
+        nxt = int(starts[newton_id + 1]) if newton_id + 1 < starts.size else coord_count
+        if nxt - adr != nq:
+            raise RuntimeError(f"Newton joint {name!r} coord span {nxt - adr} != bundle nq {nq}")
+        dst = int(bundle_model.jnt_qposadr[joint_id])
+        out[adr : adr + nq] = src[dst : dst + nq].astype(np.float32)
+    return out
+
+
+def bundle_qvel_to_newton(bundle_model: Any, newton_model: Any, bundle_qvel_newton: np.ndarray, joint_qd: np.ndarray) -> np.ndarray:
+    """Write bundle-ordered Newton ``qvel`` into the live Newton ``joint_qd`` layout."""
+    labels = [str(label) for label in list(newton_model.joint_label)]
+    starts = np.asarray(
+        newton_model.joint_qd_start.numpy() if hasattr(newton_model.joint_qd_start, "numpy") else newton_model.joint_qd_start,
+        dtype=np.int32,
+    ).reshape(-1)
+    dof_count = int(getattr(newton_model, "joint_dof_count", joint_qd.size))
+    out = np.asarray(joint_qd, dtype=np.float32).reshape(-1).copy()
+    src = np.asarray(bundle_qvel_newton, dtype=np.float64).reshape(-1)
+    import mujoco
+
+    for joint_id in range(int(bundle_model.njnt)):
+        name = mujoco.mj_id2name(bundle_model, mujoco.mjtObj.mjOBJ_JOINT, joint_id) or ""
+        _nq, nv = _joint_nq_nv(int(bundle_model.jnt_type[joint_id]))
+        newton_id = _unique_joint_index(labels, name)
+        adr = int(starts[newton_id])
+        nxt = int(starts[newton_id + 1]) if newton_id + 1 < starts.size else dof_count
+        if nxt - adr != nv:
+            raise RuntimeError(f"Newton joint {name!r} dof span {nxt - adr} != bundle nv {nv}")
+        dst = int(bundle_model.jnt_dofadr[joint_id])
+        out[adr : adr + nv] = src[dst : dst + nv].astype(np.float32)
+    return out
 
 
 class NewtonFileSim(NewtonSim):
@@ -61,7 +172,9 @@ class NewtonFileSim(NewtonSim):
         self._sync_cache: tuple[Any, Any, list[tuple[int, int]] | None] | None = None
         self.get_data_into_calls = 0
         mj_model = getattr(self.solver, "mj_model", None)
-        self.dt = float(bundle.mj_model.opt.timestep if mj_model is None else mj_model.opt.timestep)
+        # Newton may leave the compiled solver at its 0.002 s default. The
+        # control loop and MJCF both use the bundle timestep.
+        self.dt = float(bundle.mj_model.opt.timestep)
         if mj_model is not None:
             mj_model.opt.timestep = self.dt
             mj_model.geom_gap[:] = 0.0
@@ -70,6 +183,9 @@ class NewtonFileSim(NewtonSim):
             gap = mjw_model.geom_gap
             if hasattr(gap, "fill_"):
                 gap.fill_(0.0)
+        timestep = getattr(getattr(mjw_model, "opt", None), "timestep", None)
+        if timestep is not None and hasattr(timestep, "fill_"):
+            timestep.fill_(self.dt)
         self.reset()
 
     def note_solver_step(self) -> None:
@@ -119,7 +235,11 @@ class NewtonFileSim(NewtonSim):
                             f"Warp contact geom ids ({g1}, {g2}) are outside solver ngeom {ngeom}"
                         )
         else:
-            q_host = np.asarray(mj_data.qpos, dtype=np.float64)
+            q_host = solver_qpos_to_bundle(
+                self.bundle.mj_model,
+                mj_model,
+                np.asarray(mj_data.qpos, dtype=np.float64),
+            )
             q_ref = self.get_qpos()
             if float(np.max(np.abs(q_host[: q_ref.size] - q_ref))) > 2e-3:
                 raise RuntimeError("Newton CPU contact data is stale relative to host qpos")
@@ -139,16 +259,15 @@ class NewtonFileSim(NewtonSim):
             reset_fn(self.state_0)
         qpos_mj = self.bundle.mj_model.qpos0.copy() if qpos is None else np.asarray(qpos, dtype=np.float64)
         qvel_mj = np.zeros(self.bundle.mj_model.nv) if qvel is None else np.asarray(qvel, dtype=np.float64)
+        from shared.floating_base import articulation_slices
+
+        slices = articulation_slices(self.bundle.mj_model)
+        qpos_newton = mujoco_to_newton_qpos(qpos_mj, slices)
+        qvel_newton = mujoco_to_newton_qvel(qpos_mj, qvel_mj, slices)
         joint_q = np.asarray(self.state_0.joint_q.numpy(), dtype=np.float32).reshape(-1)
         joint_qd = np.asarray(self.state_0.joint_qd.numpy(), dtype=np.float32).reshape(-1)
-        nq = int(self.bundle.mj_model.nq)
-        nv = int(self.bundle.mj_model.nv)
-        if joint_q.size < nq or joint_qd.size < nv:
-            raise RuntimeError(
-                f"Newton joint state is smaller than MuJoCo nq/nv: {joint_q.size}/{joint_qd.size} vs {nq}/{nv}"
-            )
-        joint_q[:nq] = qpos_mj.astype(np.float32)
-        joint_qd[:nv] = qvel_mj.astype(np.float32)
+        joint_q = bundle_qpos_to_newton(self.bundle.mj_model, self.newton_model, qpos_newton, joint_q)
+        joint_qd = bundle_qvel_to_newton(self.bundle.mj_model, self.newton_model, qvel_newton, joint_qd)
         self.state_0.joint_q.assign(joint_q)
         self.state_0.joint_qd.assign(joint_qd)
         import newton
@@ -172,8 +291,10 @@ class NewtonFileSim(NewtonSim):
             mjw_data = getattr(self.solver, "mjw_data", None)
             if mjw_data is None:
                 raise RuntimeError("GPU SolverMuJoCo is missing mjw_data")
-            return mjw_numpy_vector(mjw_data, "qpos", int(mj_model.nq))
-        return np.asarray(mj_data.qpos, dtype=np.float64).copy()
+            solver_qpos = mjw_numpy_vector(mjw_data, "qpos", int(mj_model.nq))
+        else:
+            solver_qpos = np.asarray(mj_data.qpos, dtype=np.float64).copy()
+        return solver_qpos_to_bundle(self.bundle.mj_model, mj_model, solver_qpos)
 
     def get_qvel(self) -> np.ndarray:
         """Return MuJoCo-ordered ``qvel``. CUDA reads ``mjw_data.qvel`` directly."""
@@ -182,8 +303,10 @@ class NewtonFileSim(NewtonSim):
             mjw_data = getattr(self.solver, "mjw_data", None)
             if mjw_data is None:
                 raise RuntimeError("GPU SolverMuJoCo is missing mjw_data")
-            return mjw_numpy_vector(mjw_data, "qvel", int(mj_model.nv))
-        return np.asarray(mj_data.qvel, dtype=np.float64).copy()
+            solver_qvel = mjw_numpy_vector(mjw_data, "qvel", int(mj_model.nv))
+        else:
+            solver_qvel = np.asarray(mj_data.qvel, dtype=np.float64).copy()
+        return solver_qvel_to_bundle(self.bundle.mj_model, mj_model, solver_qvel)
 
     def device_actuator_length(self) -> np.ndarray:
         """Return CUDA ``mjw_data.actuator_length`` in MuJoCo actuator order."""
