@@ -34,6 +34,10 @@ pytest labs/mujoco_port/tests/ -v
 python labs/mujoco_port/src/demo_cube_draw.py --backend mujoco --device cpu --num-envs 1 --no-render
 ```
 
+## Phase 2 Labs 1 and 2
+
+See `docs/phase2_labs_1_2.md` for Lab 1 square draw, Lab 2 Menagerie UR5e cube draw, benchmark, and WGL-safe MP4 replay. CUDA commands use `--device cuda` and fail loudly if Warp CUDA is missing.
+
 ## Docs
 
 - English: `docs/overview.md`
