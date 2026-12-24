@@ -511,6 +511,25 @@ def read_cpu_probe_force(
     )
 
 
+def _warp_contact_type() -> Any:
+    """Return ``mujoco_warp`` ``ContactType`` from the public or 4.1.0 private module."""
+    import mujoco_warp
+
+    contact_type = getattr(getattr(mujoco_warp, "types", None), "ContactType", None)
+    if contact_type is None:
+        try:
+            from mujoco_warp._src.types import ContactType as contact_type
+        except Exception as exc:
+            raise RuntimeError(
+                "mujoco_warp ContactType is missing from mujoco_warp.types and mujoco_warp._src.types"
+            ) from exc
+    if contact_type is None:
+        raise RuntimeError(
+            "mujoco_warp ContactType is missing from mujoco_warp.types and mujoco_warp._src.types"
+        )
+    return contact_type
+
+
 def warp_contact_geoms(mjw_data: Any, world_id: int, ncon: int) -> list[tuple[int, int]]:
     """Read exported contact geom pairs for one world from ``mjw_data``.
 
@@ -523,9 +542,8 @@ def warp_contact_geoms(mjw_data: Any, world_id: int, ncon: int) -> list[tuple[in
     nacon = min(int(mjw_data.nacon.numpy()[0]), int(mjw_data.naconmax))
     worldid = np.asarray(mjw_data.contact.worldid.numpy()[:nacon])
     ctype = np.asarray(mjw_data.contact.type.numpy()[:nacon])
-    exported = int(mujoco_warp.types.ContactType.CONSTRAINT) | int(
-        mujoco_warp.types.ContactType.PASSIVE
-    )
+    contact_type = _warp_contact_type()
+    exported = int(contact_type.CONSTRAINT) | int(contact_type.PASSIVE)
     mask = (worldid == int(world_id)) & ((ctype & exported) != 0)
     geoms = np.asarray(mjw_data.contact.geom.numpy()[:nacon])[mask]
     contact_geoms = [(int(pair[0]), int(pair[1])) for pair in geoms]
