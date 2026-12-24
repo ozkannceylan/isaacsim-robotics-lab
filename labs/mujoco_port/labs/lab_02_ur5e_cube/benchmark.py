@@ -107,16 +107,24 @@ def query_pid_vram_mb(pid: int | None = None) -> dict[str, Any]:
 
 
 def _one_step(sim: Any, ctrl: np.ndarray, graph: Any | None) -> None:
-    """Execute the timed work boundary once."""
-    if graph is None:
-        sim.step(ctrl)
-        return
-    import warp as wp
+    """Execute the timed work boundary once.
 
-    sim.write_ctrl(ctrl)
-    wp.capture_launch(graph)
-    sim.state_0, sim.state_1 = sim.state_1, sim.state_0
-    sim._refresh_overflow()
+    CUDA Newton backends always do ``write_ctrl`` + solver advance + state swap
+    + overflow refresh. Graph capture replaces only the solver advance with
+    ``capture_launch``. CPU backends keep ``sim.step(ctrl)``.
+    """
+    if hasattr(sim, "write_ctrl") and hasattr(sim, "solver_step"):
+        sim.write_ctrl(ctrl)
+        if graph is None:
+            sim.solver_step()
+            return
+        import warp as wp
+
+        wp.capture_launch(graph)
+        sim.state_0, sim.state_1 = sim.state_1, sim.state_0
+        sim._refresh_overflow()
+        return
+    sim.step(ctrl)
 
 
 def _capture_graph(sim: NewtonBatchSim) -> Any:

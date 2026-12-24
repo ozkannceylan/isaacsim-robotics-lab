@@ -43,13 +43,29 @@ def _newton_available() -> bool:
         return False
 
 
+def _host_int_max(attr: object) -> int:
+    """Copy a Warp or NumPy contact-count field to host and return the max."""
+    if hasattr(attr, "numpy"):
+        arr = np.asarray(attr.numpy()).reshape(-1)
+    else:
+        arr = np.asarray(attr).reshape(-1)
+    return int(np.max(arr)) if arr.size else 0
+
+
 def synced_gpu_ncon(sim: NewtonSim) -> int:
-    """Read GPU contact count from ``mjw_data``, not potentially stale ``mj_data``."""
+    """Read GPU contact count after an explicit GPU-to-host sync.
+
+    Uses ``mjw_data.ncon`` / ``nacon`` and ``mujoco_warp.get_data_into``.
+    ``solver.mj_data.ncon`` is trusted only after that host copy, and only
+    when host ``qpos`` matches ``joint_q``.
+    """
     if sim.solver_mode != "mujoco_warp":
         raise RuntimeError(f"synced_gpu_ncon requires mujoco_warp, got {sim.solver_mode}")
     mjw_data = getattr(sim.solver, "mjw_data", None)
-    if mjw_data is None:
-        raise RuntimeError("GPU solver is missing mjw_data")
+    mj_model = getattr(sim.solver, "mj_model", None)
+    mj_data = getattr(sim.solver, "mj_data", None)
+    if mjw_data is None or mj_model is None or mj_data is None:
+        raise RuntimeError("GPU solver is missing mjw_data/mj_model/mj_data")
     attr = getattr(mjw_data, "ncon", None)
     source = "mjw_data.ncon"
     if attr is None:
@@ -57,32 +73,80 @@ def synced_gpu_ncon(sim: NewtonSim) -> int:
         source = "mjw_data.nacon"
     if attr is None:
         raise RuntimeError("mjw_data exposes neither ncon nor nacon")
-    arr = np.asarray(attr.numpy()).reshape(-1)
-    ncon = int(np.max(arr)) if arr.size else 0
-    q_ref = sim.get_qpos()
-    q_gpu = np.asarray(sim.state_0.joint_q.numpy(), dtype=np.float64).reshape(-1)
-    if float(np.max(np.abs(q_gpu[: q_ref.size] - q_ref))) > 2e-3:
-        raise RuntimeError("GPU joint_q host copy is stale relative to get_qpos()")
+    ncon_gpu = _host_int_max(attr)
+    import mujoco_warp
+
+    mujoco_warp.get_data_into(mj_data, mj_model, mjw_data, world_id=0)
+    q_host = np.asarray(mj_data.qpos, dtype=np.float64).reshape(-1)
+    q_ref = np.asarray(sim.get_qpos(), dtype=np.float64).reshape(-1)
+    if q_host.size < q_ref.size or float(np.max(np.abs(q_host[: q_ref.size] - q_ref))) > 2e-3:
+        raise RuntimeError("GPU contact host copy is stale: mj_data.qpos does not match joint_q")
+    ncon_host = int(mj_data.ncon)
     sim._gpu_ncon_source = source  # type: ignore[attr-defined]
-    return ncon
+    sim._gpu_ncon_host_after_sync = ncon_host  # type: ignore[attr-defined]
+    return ncon_gpu
 
 
-def empirical_ctrl_response(sim: NewtonSim, ctrl: np.ndarray) -> dict[str, object]:
-    """Measure whether nonzero CTRL_DIRECT actually moves ``qpos``."""
-    q0 = sim.get_qpos().copy()
-    sim.step(ctrl)
-    q1 = sim.get_qpos().copy()
-    delta = float(np.max(np.abs(q1[: ctrl.size] - q0[: ctrl.size])))
+def empirical_ctrl_response(sim: object, ctrl: np.ndarray, n_steps: int = 1) -> dict[str, object]:
+    """Measure whether nonzero ctrl actually moves ``qpos``."""
+    q0 = np.asarray(sim.get_qpos(), dtype=np.float64).copy()
+    for _ in range(int(n_steps)):
+        sim.step(ctrl)
+    q1 = np.asarray(sim.get_qpos(), dtype=np.float64).copy()
+    n = min(int(ctrl.size), int(q0.size), int(q1.size))
+    delta = float(np.max(np.abs(q1[:n] - q0[:n])))
     ctrl_source = None
-    mujoco_ns = getattr(sim.newton_model, "mujoco", None)
+    newton_model = getattr(sim, "newton_model", None)
+    mujoco_ns = getattr(newton_model, "mujoco", None) if newton_model is not None else None
     if mujoco_ns is not None and hasattr(mujoco_ns, "ctrl_source"):
         ctrl_source = np.asarray(mujoco_ns.ctrl_source.numpy()).reshape(-1).tolist()
     return {
         "qpos_delta": delta,
         "moved": bool(delta > 1.0e-8),
         "ctrl_source": ctrl_source,
-        "solver_mode": sim.solver_mode,
+        "solver_mode": getattr(sim, "solver_mode", None),
+        "n_steps": int(n_steps),
     }
+
+
+def diagnose_ur5e_gap_ncon(sim: object, home: np.ndarray) -> dict[str, int]:
+    """Record raw free-space ``ncon`` at ``geom_gap`` 0 and 0.1 on one live sim."""
+    mj_model = getattr(sim, "model", None)
+    if mj_model is None:
+        mj_model = getattr(getattr(sim, "solver", None), "mj_model", None)
+    if mj_model is None or not hasattr(mj_model, "geom_gap"):
+        raise RuntimeError("diagnose_ur5e_gap_ncon requires a MuJoCo mj_model.geom_gap")
+    original = np.asarray(mj_model.geom_gap, dtype=np.float64).copy()
+    mjw_model = getattr(getattr(sim, "solver", None), "mjw_model", None)
+
+    def _write_gap(value: float) -> None:
+        mj_model.geom_gap[:] = float(value)
+        if mjw_model is not None and hasattr(mjw_model, "geom_gap"):
+            gap_field = mjw_model.geom_gap
+            if hasattr(gap_field, "fill_"):
+                gap_field.fill_(float(value))
+
+    def _ncon() -> int:
+        if getattr(sim, "solver_mode", None) == "mujoco_warp":
+            return int(synced_gpu_ncon(sim))  # type: ignore[arg-type]
+        data = getattr(sim, "data", None)
+        if data is None:
+            data = getattr(getattr(sim, "solver", None), "mj_data", None)
+        if data is None:
+            raise RuntimeError("No contact data available for gap diagnostic")
+        return int(data.ncon)
+
+    _write_gap(0.0)
+    sim.reset(home)
+    ncon_gap0 = _ncon()
+    _write_gap(0.1)
+    sim.reset(home)
+    ncon_gap01 = _ncon()
+    mj_model.geom_gap[:] = original
+    if mjw_model is not None and hasattr(mjw_model, "geom_gap") and hasattr(mjw_model.geom_gap, "assign"):
+        mjw_model.geom_gap.assign(original.astype(np.float32))
+    sim.reset(home)
+    return {"ncon_gap0": int(ncon_gap0), "ncon_gap01": int(ncon_gap01)}
 
 
 def test_cubic_endpoint_velocity_is_zero() -> None:
@@ -200,9 +264,10 @@ def test_cuda_ur5e_free_space_ncon_zero_from_mjw_data() -> None:
     ncon = synced_gpu_ncon(sim)
     assert ncon == 0
     assert sim.overflow_count == 0
+    assert int(getattr(sim, "_gpu_ncon_host_after_sync", -1)) == 0
     mj_model = getattr(sim.solver, "mj_model", None)
     if mj_model is not None:
-        # Runtime writes geom_gap to 0; this assertion records the live value.
+        # Runtime writes geom_gap to 0; this assertion records the live host value.
         assert float(np.max(np.abs(np.asarray(mj_model.geom_gap)))) == 0.0
 
 
@@ -216,7 +281,48 @@ def test_ctrl_direct_moves_qpos_on_newton() -> None:
     assert report["moved"] is True
     assert report["qpos_delta"] > 1.0e-8
     if report["ctrl_source"] is not None:
-        assert report["ctrl_source"] == [1, 1] or all(int(v) == 1 for v in report["ctrl_source"])
+        assert all(int(v) == 1 for v in report["ctrl_source"])
+
+
+@pytest.mark.skipif(not menagerie_available(), reason="Menagerie UR5e is not installed")
+def test_ur5e_cpu_nonzero_ctrl_moves_qpos() -> None:
+    """Menagerie UR5e position servos move qpos when ctrl differs from home."""
+    from labs.lab_02_ur5e_cube.run import Q_HOME
+    from shared.runtime import CpuMuJoCoSim
+
+    bundle = build_ur5e_scene(torque_mode=False)
+    sim = CpuMuJoCoSim(bundle)
+    sim.reset(Q_HOME)
+    ctrl = Q_HOME.copy()
+    ctrl[0] += 0.25
+    report = empirical_ctrl_response(sim, ctrl, n_steps=20)
+    assert report["moved"] is True, report
+    gap = diagnose_ur5e_gap_ncon(sim, Q_HOME)
+    assert gap["ncon_gap0"] == 0, gap
+    # Raw comparison only; CUDA gap=0.1 stays unrun on this VM.
+    assert "ncon_gap01" in gap
+
+
+@pytest.mark.skipif(not menagerie_available(), reason="Menagerie UR5e is not installed")
+@pytest.mark.skipif(not _newton_available(), reason="Newton is not installed")
+def test_ur5e_newton_ctrl_direct_moves_qpos() -> None:
+    """UR5e CTRL_DIRECT is accepted only if nonzero position ctrl changes qpos."""
+    from labs.lab_02_ur5e_cube.run import Q_HOME
+
+    bundle = build_ur5e_scene(torque_mode=False)
+    device = "cuda" if _cuda_available() else "newton-cpu"
+    sim = NewtonSim(bundle, device=device)
+    sim.reset(Q_HOME)
+    ctrl = Q_HOME.copy()
+    ctrl[0] += 0.25
+    report = empirical_ctrl_response(sim, ctrl, n_steps=20)
+    assert report["moved"] is True, report
+    if report["ctrl_source"] is not None:
+        assert all(int(v) == 1 for v in report["ctrl_source"]), report
+    if sim.solver_mode == "mujoco_warp":
+        assert synced_gpu_ncon(sim) == 0
+    gap = diagnose_ur5e_gap_ncon(sim, Q_HOME)
+    assert gap["ncon_gap0"] == 0, gap
 
 
 def test_render_modules_never_import_mujoco_renderer() -> None:

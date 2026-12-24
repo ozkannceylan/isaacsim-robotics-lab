@@ -6,9 +6,10 @@ This note covers the two-link square draw and the Menagerie UR5e cube draw. CPU 
 
 - `--device cuda` raises if Warp CUDA is missing. There is no silent CPU fallback.
 - Metrics JSON records `solver_mode`, `overflow_count`, and the device name.
-- CUDA contact counts in the new tests come from `mjw_data.ncon` / `nacon` after a host copy of `joint_q`. They do not treat `solver.mj_data.ncon` as fresh by itself.
+- CUDA contact counts in the new tests come from `mjw_data.ncon` / `nacon` after `mujoco_warp.get_data_into` and a host `qpos` vs `joint_q` check. They do not treat unsynced `solver.mj_data.ncon` as fresh.
 - CTRL_DIRECT is checked by a nonzero `ctrl` changing `qpos`. A boolean flag or `ctrl_source` alone is not treated as proof.
 - `benchmark.py` times the same work for ungraphed and graphed steps: `write_ctrl` + solver step or `capture_launch` + state swap + overflow refresh. PR #10 probe timings mixed `sim.step(ctrl)` with `solver.step(...)` alone, so this note does not quote a speedup ratio from that probe.
+- `gap=0.1` and Menagerie class-name collection are reported only from commands run on this VM. CUDA `gap=0.1` was not run.
 
 ## Laptop commands (RTX 4050)
 
@@ -46,7 +47,16 @@ Measured on the Cloud Agent VM (`solver_mode=mujoco_cpu`, no CUDA driver):
 | Lab 1 square | 0.009 mm | 0.072 Nm | n/a | 0 |
 | Lab 2 N=1 cube | 0.292 mm | 19.26 Nm | 0 | 0 |
 
-`pytest labs/mujoco_port/tests/test_lab01_lab02.py -v`: 9 passed, 4 skipped. The skips are the four CUDA gates, each with reason `CUDA Warp is unavailable`. `--device cuda` raised `CUDA device requested but warp.is_cuda_available() is false`.
+`pytest labs/mujoco_port/tests/test_lab01_lab02.py -v --durations=10`: **11 passed, 4 skipped**, 6.18 s. Slowest calls: two-link Newton CTRL_DIRECT 1.85 s, UR5e Newton CTRL_DIRECT 1.42 s, Lab 2 CPU N=1 0.98 s. The four skips are the CUDA gates, each with reason `CUDA Warp is unavailable`.
+
+CPU diagnostic log from this VM (`build_ur5e_scene` + home pose):
+
+- collected classes: `visual=('visual',)`, `collider=('collision', 'eef_collision')`
+- MuJoCo CPU `ncon` at `Q_HOME`: `geom_gap=0` -> `0`; `geom_gap=0.1` -> `2`
+- Newton CPU `ncon` at `Q_HOME`: `geom_gap=0` -> `0`; after writing `mj_model.geom_gap=0.1` and reset -> `1`
+- Newton CPU UR5e `ctrl_source=[1, 1, 1, 1, 1, 1]`; 20 steps with `ctrl[0] += 0.25` moved `qpos` by `0.042281` rad
+
+CUDA `ncon`, CUDA `gap=0.1`, graphed step time, and per-PID VRAM were not run. `--device cuda` raised `CUDA device requested but warp.is_cuda_available() is false`.
 
 ## Gates
 
