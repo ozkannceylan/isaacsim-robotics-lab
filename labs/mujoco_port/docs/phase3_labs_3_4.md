@@ -78,6 +78,8 @@ python labs/mujoco_port/labs/lab_04_rrt_slalom/run.py --device cuda \
 
 `--render-mp4` starts a second process that reads the `.npz` and uses ViewerGL only. Do not import `mujoco.Renderer` in that process. `FFMPEG_BIN` and `FFMPEG_CODEC` override the encoder. Windows `.cmd` / `.bat` shims go through `cmd /c` via `shared/ffmpeg_encode.py` and `is_windows()`.
 
+Newton 1.9 stores `body_world_start` as an exclusive end. On the Lab 3 table model, `body_q.shape == (22, 7)` and `body_world_start == [22, 22, 22]`. On the Lab 4 obstacle model, `body_q.shape == (26, 7)` and `body_world_start == [26, 26, 26]`. Indexing `body_q[starts[0]]` therefore raises `IndexError`. `shared/viewer_replay.py` uses `starts[0]` only when `0 <= starts[0] < body_q.shape[0]`, otherwise it falls back to body `0` (`ur5e/worldbody/base`) and still adds `viewer.world_offsets[0, :3]`. Replay visibility uses `shape_label`: `*_visual` meshes and unclassed table / floor / `box_` geoms get `ShapeFlags.VISIBLE`. Robot collision meshes stay hidden so they do not z-fight the visual links.
+
 ## VM CPU results
 
 Measured on the Cloud Agent VM (`solver_mode=mujoco_cpu`, no CUDA driver):
@@ -88,4 +90,19 @@ Measured on the Cloud Agent VM (`solver_mode=mujoco_cpu`, no CUDA driver):
 | Lab 3 line | mean `5.002 N`, in-band `94.32%`, max XY `1.69 mm`, contact `4.823 s`, passed |
 | Lab 4 slalom | RMS `0.00058 rad`, final `0.00015 rad`, min clearance `0.03045 m`, goal `0.00014 m`, obstacle contacts `0`, planning `92.3 s`, duration `67.35 s`, passed |
 
-The original Lab 3 line trace on this VM also reports contact `4.823 s` and in-band `94.32%`. CUDA gates were not run: `--device cuda` raised `CUDA device requested but warp.is_cuda_available() is false`. The `@pytest.mark.cuda` Lab 3/4 check is skipped automatically on this VM.
+The original Lab 3 line trace on this VM also reports contact `4.823 s` and in-band `94.32%`. CUDA gates were not run on this VM: `--device cuda` raised `CUDA device requested but warp.is_cuda_available() is false`. The `@pytest.mark.cuda` Lab 3/4 check is skipped automatically here.
+
+## RTX 4050 CUDA results
+
+Measured on the laptop RTX 4050 after `a7971397aa4192352218694eb7a02144b44e5ba0`:
+
+| Run | Result |
+| --- | --- |
+| Targeted pytest | `16 passed`, `1 skipped` (`test_cuda_request_fails_without_fallback`), `0 failed`, `98.34 s`; `test_cuda_lab3_contact_and_lab4_step_cost` `22.22 s` |
+| Lab 3 replay probe | `cuda_g0` `61.01 ms/step`, `cuda_g1` `29.33 ms/step`, `g0_vs_g1` `0.0 / 0.0`; `get_data_into` `0` when `ncon=0`, max `1` when `ncon>0` |
+| Lab 4 free-space probe | `cuda_g0` `37.46 ms/step`, `cuda_g1` `4.98 ms/step`, `get_data_into=0` |
+| Lab 3 hold CUDA `--graphed 1` | passed, `wall_s=152.37` (`19.05 ms/step`), mean `4.912 N`, in-band `100.0%`, max XY `2.97 mm`, overflow `0`, `ncon_max=2`, `get_data_into_calls=3180` |
+| Lab 3 line CUDA `--graphed 1` | passed, `wall_s=302.53` (`22.81 ms/step`), mean `5.004 N`, in-band `99.78%`, max XY `1.60 mm`, overflow `0`, `ncon_max=4`, `get_data_into_calls=7758` |
+| Lab 4 slalom CUDA `--graphed 1` | passed, planning `561.73 s`, `wall_s=654.23` (about `92.5 s` for `67850` CUDA steps), duration `67.35 s`, RMS `0.001565 rad`, final `3.33e-5 rad`, goal `0.000100 m`, min clearance `0.03066 m`, obstacle contacts `0`, `ncon_max=0`, overflow `0`, `get_data_into_calls=0` |
+
+The first RTX 4050 MP4 attempt crashed in `rendered_origin()` with `IndexError` because `body_world_start[0]` equalled `body_count`. After the exclusive-end fallback, diagnostic renders wrote `lab03_hold.mp4` (`243` frames), `lab03_line.mp4` (`402` frames), and `lab04_slalom.mp4` (`2057` frames).

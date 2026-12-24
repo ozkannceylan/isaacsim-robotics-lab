@@ -14,6 +14,7 @@ if str(LAB_DIR) not in sys.path:
 
 from shared.ffmpeg_encode import encode_mp4  # noqa: E402
 from shared.planning import OBSTACLES, SLALOM_WAYPOINTS  # noqa: E402
+from shared.viewer_replay import rendered_origin, show_scene_shapes  # noqa: E402
 
 LAB4_LOOK_AT = np.array([0.50, 0.00, 0.45], dtype=np.float64)
 LAB4_CAMERA_OFFSET = np.array([0.95, -1.05, 0.60], dtype=np.float64)
@@ -45,26 +46,8 @@ def lab4_camera_pose() -> tuple[np.ndarray, float, float]:
 
 
 def _show_scene_shapes(model: object) -> None:
-    """Make unclassed obstacle/table/floor colliders visible in ViewerGL."""
-    import newton
-
-    flags = np.asarray(model.shape_flags.numpy(), dtype=np.int32)
-    flags |= int(newton.ShapeFlags.VISIBLE)
-    model.shape_flags.assign(flags)
-
-
-def rendered_origin(model: object, state: object, viewer: object) -> np.ndarray:
-    """Return the robot base where ViewerGL draws it: ``body_q + world_offsets``."""
-    body_q = np.asarray(state.body_q.numpy(), dtype=np.float64)
-    starts = np.asarray(model.body_world_start.numpy(), dtype=np.int32)
-    origin = body_q[int(starts[0]), :3].copy()
-    offsets = getattr(viewer, "world_offsets", None)
-    if offsets is None:
-        return origin
-    visual = np.asarray(offsets.numpy() if hasattr(offsets, "numpy") else offsets, dtype=np.float64)
-    if visual.ndim == 2 and visual.shape[0] >= 1:
-        origin = origin + visual[0, :3]
-    return origin
+    """Make visual meshes and unclassed obstacle/table/floor colliders visible."""
+    show_scene_shapes(model)
 
 
 def box_wireframe(center: np.ndarray, half: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

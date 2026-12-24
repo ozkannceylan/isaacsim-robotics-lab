@@ -53,6 +53,8 @@ Reset bunu açıklamaz. MuJoCo 14 vektörü Newton menteşe önekine yazıldıkt
 
 `--render-mp4` kaydı ayrı bir süreçte okur ve yalnızca ViewerGL kullanır. `FFMPEG_BIN` ve `FFMPEG_CODEC` kodlayıcıyı değiştirir. Windows `.cmd` / `.bat` sarmalayıcıları `shared/ffmpeg_encode.py` ve `is_windows()` ile `cmd /c` üzerinden çalışır.
 
+Newton 1.9 `body_world_start` değerini dışlayıcı bitiş olarak saklar. Lab 3 masa modelinde `body_q.shape == (22, 7)` ve `body_world_start == [22, 22, 22]` olur. Lab 4 engel modelinde `body_q.shape == (26, 7)` ve `body_world_start == [26, 26, 26]` olur. `body_q[starts[0]]` bu yüzden `IndexError` verir. `shared/viewer_replay.py`, `starts[0]` değerini yalnızca `0 <= starts[0] < body_q.shape[0]` iken kullanır; aksi halde gövde `0` (`ur5e/worldbody/base`) seçilir ve `viewer.world_offsets[0, :3]` eklenir. Tekrar görünürlüğü `shape_label` kullanır: `*_visual` ağları ve sınıfsız masa / zemin / `box_` geomları `ShapeFlags.VISIBLE` alır. Robot çarpışma ağları gizli kalır; görsel uzuvlarla z-fighting oluşmaz.
+
 ## VM CPU sonuçları
 
 Cloud Agent VM üzerinde ölçüldü (`solver_mode=mujoco_cpu`, CUDA sürücüsü yok):
@@ -63,4 +65,19 @@ Cloud Agent VM üzerinde ölçüldü (`solver_mode=mujoco_cpu`, CUDA sürücüs�
 | Lab 3 çizgi | ortalama `5.002 N`, bant içi `94.32%`, en büyük XY `1.69 mm`, temas `4.823 s`, geçti |
 | Lab 4 slalom | RMS `0.00058 rad`, son hata `0.00015 rad`, en küçük açıklık `0.03045 m`, hedef `0.00014 m`, engel teması `0`, planlama `92.3 s`, süre `67.35 s`, geçti |
 
-CUDA kapıları çalıştırılmadı: `--device cuda` çağrısı `CUDA device requested but warp.is_cuda_available() is false` hatası verdi. `@pytest.mark.cuda` Lab 3/4 denetimi bu VM'de otomatik atlanır.
+CUDA kapıları bu VM'de çalıştırılmadı: `--device cuda` çağrısı `CUDA device requested but warp.is_cuda_available() is false` hatası verdi. `@pytest.mark.cuda` Lab 3/4 denetimi burada otomatik atlanır.
+
+## RTX 4050 CUDA sonuçları
+
+`a7971397aa4192352218694eb7a02144b44e5ba0` sonrasında dizüstü RTX 4050 üzerinde ölçüldü:
+
+| Koşu | Sonuç |
+| --- | --- |
+| Hedef pytest | `16 passed`, `1 skipped` (`test_cuda_request_fails_without_fallback`), `0 failed`, `98.34 s`; `test_cuda_lab3_contact_and_lab4_step_cost` `22.22 s` |
+| Lab 3 tekrar sondası | `cuda_g0` `61.01 ms/adim`, `cuda_g1` `29.33 ms/adim`, `g0_vs_g1` `0.0 / 0.0`; `ncon=0` iken `get_data_into=0`, `ncon>0` iken en fazla `1` |
+| Lab 4 serbest uzay sondası | `cuda_g0` `37.46 ms/adim`, `cuda_g1` `4.98 ms/adim`, `get_data_into=0` |
+| Lab 3 tutuş CUDA `--graphed 1` | geçti, `wall_s=152.37` (`19.05 ms/adim`), ortalama `4.912 N`, bant içi `100.0%`, en büyük XY `2.97 mm`, overflow `0`, `ncon_max=2`, `get_data_into_calls=3180` |
+| Lab 3 çizgi CUDA `--graphed 1` | geçti, `wall_s=302.53` (`22.81 ms/adim`), ortalama `5.004 N`, bant içi `99.78%`, en büyük XY `1.60 mm`, overflow `0`, `ncon_max=4`, `get_data_into_calls=7758` |
+| Lab 4 slalom CUDA `--graphed 1` | geçti, planlama `561.73 s`, `wall_s=654.23` (`67850` CUDA adımı için yaklaşık `92.5 s`), süre `67.35 s`, RMS `0.001565 rad`, son `3.33e-5 rad`, hedef `0.000100 m`, en küçük açıklık `0.03066 m`, engel teması `0`, `ncon_max=0`, overflow `0`, `get_data_into_calls=0` |
+
+İlk RTX 4050 MP4 denemesi `rendered_origin()` içinde `IndexError` ile düştü; `body_world_start[0]` değeri `body_count` idi. Dışlayıcı bitiş yedekinden sonra tanı kayıtları `lab03_hold.mp4` (`243` kare), `lab03_line.mp4` (`402` kare) ve `lab04_slalom.mp4` (`2057` kare) yazdı.

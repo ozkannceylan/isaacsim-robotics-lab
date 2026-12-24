@@ -69,3 +69,17 @@
 - **Root cause:** `sync_sim_world`, `get_qpos()`, torque inversion, and force reads each copied the whole Warp state. `get_qpos()` itself called `_solver_mj()`.
 - **Fix:** Cache one host snapshot per `_step_seq`. Read `qpos`, `qvel`, `actuator_length`, and `actuator_velocity` from `mjw_data`. Skip the copy when `nacon==0`.
 - **Takeaway:** Device vectors are cheap. A full host sync is not.
+
+## L-011: Newton 1.9 `body_world_start` is an exclusive end
+
+- **Symptom:** Lab 3 and Lab 4 `--render-mp4` crashed with `IndexError: index 22 is out of bounds for axis 0 with size 22` (Lab 4: index `26` / size `26`).
+- **Root cause:** Newton 1.9 stores `body_world_start == [body_count, body_count, body_count]` for one world. `rendered_origin()` treated `starts[0]` as a body index.
+- **Fix:** Use `starts[0]` only when it is in range. Otherwise use body `0` (`ur5e/worldbody/base`) and still add `viewer.world_offsets[0, :3]`.
+- **Takeaway:** Do not index `body_q` with an exclusive world end.
+
+## L-012: Replay must not show robot collision meshes
+
+- **Symptom:** Lab 3/4 MP4 frames showed bright debug-colored links and z-fighting on `upper_arm_link` and `wrist_2_link`.
+- **Root cause:** `_show_scene_shapes()` set `ShapeFlags.VISIBLE` on every shape, including robot collision meshes that sit on the visual meshes.
+- **Fix:** Use `shape_label` to show `*_visual` meshes and unclassed table / floor / `box_` geoms only. Leave robot collision shapes hidden.
+- **Takeaway:** Unclassed scene geoms need visibility. Robot colliders do not.

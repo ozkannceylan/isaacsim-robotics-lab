@@ -493,3 +493,120 @@ def test_cuda_lab3_contact_and_lab4_step_cost(table_bundle, slalom_bundle) -> No
     else:
         assert lab4.get_data_into_calls <= n_steps + 2
     assert ms_per_step < 120.0
+
+
+class _ArrayView:
+    """Tiny Warp-like array for ViewerGL origin tests."""
+
+    def __init__(self, value: np.ndarray) -> None:
+        self._value = np.asarray(value)
+
+    def numpy(self) -> np.ndarray:
+        return self._value
+
+
+class _OriginModel:
+    """Stand-in Newton model with a chosen ``body_world_start``."""
+
+    def __init__(self, starts: np.ndarray) -> None:
+        self.body_world_start = _ArrayView(starts)
+
+
+class _OriginState:
+    """Stand-in Newton state with ``body_q``."""
+
+    def __init__(self, body_q: np.ndarray) -> None:
+        self.body_q = _ArrayView(body_q)
+
+
+class _OriginViewer:
+    """Stand-in ViewerGL with ``world_offsets``."""
+
+    def __init__(self, offsets: np.ndarray) -> None:
+        self.world_offsets = _ArrayView(offsets)
+
+
+def _assert_rendered_origin_cases(render_origin, body_count: int) -> None:
+    """Check exclusive-end and in-range ``body_world_start`` layouts."""
+    body_q = np.zeros((body_count, 7), dtype=np.float64)
+    body_q[0, :3] = np.array([0.10, -0.20, 0.30])
+    body_q[1, :3] = np.array([0.40, 0.50, 0.60])
+    offsets = np.array([[1.0, 2.0, 3.0], [9.0, 9.0, 9.0]], dtype=np.float64)
+    viewer = _OriginViewer(offsets)
+    state = _OriginState(body_q)
+    exclusive = render_origin(
+        _OriginModel(np.array([body_count, body_count, body_count], dtype=np.int32)),
+        state,
+        viewer,
+    )
+    assert np.allclose(exclusive, body_q[0, :3] + offsets[0, :3])
+    in_range = render_origin(_OriginModel(np.array([1, body_count], dtype=np.int32)), state, viewer)
+    assert np.allclose(in_range, body_q[1, :3] + offsets[0, :3])
+
+
+@pytest.mark.skipif(not _newton_available(), reason="Newton is not installed")
+def test_lab3_rendered_origin_handles_exclusive_body_world_start(table_bundle) -> None:
+    """Lab 3 ViewerGL origin must survive Newton 1.9 exclusive ``body_world_start``."""
+    from labs.lab_03_ur5e_force.render_mp4 import rendered_origin
+
+    sim = NewtonFileSim(table_bundle, device="newton-cpu")
+    body_q = np.asarray(sim.state_0.body_q.numpy(), dtype=np.float64)
+    starts = np.asarray(sim.newton_model.body_world_start.numpy(), dtype=np.int32)
+    assert body_q.shape[0] == 22
+    assert int(starts[0]) == 22
+    offsets = np.array([[0.25, -0.50, 0.75]], dtype=np.float64)
+    origin = rendered_origin(sim.newton_model, sim.state_0, _OriginViewer(offsets))
+    assert np.allclose(origin, body_q[0, :3] + offsets[0, :3])
+    _assert_rendered_origin_cases(rendered_origin, body_count=22)
+
+
+@pytest.mark.skipif(not _newton_available(), reason="Newton is not installed")
+def test_lab4_rendered_origin_handles_exclusive_body_world_start(slalom_bundle) -> None:
+    """Lab 4 ViewerGL origin must survive Newton 1.9 exclusive ``body_world_start``."""
+    from labs.lab_04_rrt_slalom.render_mp4 import rendered_origin
+
+    sim = NewtonFileSim(slalom_bundle, device="newton-cpu")
+    body_q = np.asarray(sim.state_0.body_q.numpy(), dtype=np.float64)
+    starts = np.asarray(sim.newton_model.body_world_start.numpy(), dtype=np.int32)
+    assert body_q.shape[0] == 26
+    assert int(starts[0]) == 26
+    offsets = np.array([[0.25, -0.50, 0.75]], dtype=np.float64)
+    origin = rendered_origin(sim.newton_model, sim.state_0, _OriginViewer(offsets))
+    assert np.allclose(origin, body_q[0, :3] + offsets[0, :3])
+    _assert_rendered_origin_cases(rendered_origin, body_count=26)
+
+
+@pytest.mark.skipif(not _newton_available(), reason="Newton is not installed")
+def test_show_scene_shapes_hides_robot_colliders(table_bundle, slalom_bundle) -> None:
+    """Replay visibility keeps robot collision meshes hidden and scene geoms shown."""
+    import newton
+    from labs.lab_03_ur5e_force.render_mp4 import _show_scene_shapes as show_lab3
+    from labs.lab_04_rrt_slalom.render_mp4 import _show_scene_shapes as show_lab4
+
+    visible = int(newton.ShapeFlags.VISIBLE)
+    lab3 = NewtonFileSim(table_bundle, device="newton-cpu")
+    show_lab3(lab3.newton_model)
+    flags3 = np.asarray(lab3.newton_model.shape_flags.numpy(), dtype=np.int32)
+    labels3 = list(lab3.newton_model.shape_label)
+    table_ids = [i for i, name in enumerate(labels3) if "/table/" in str(name)]
+    robot_collision = [
+        i
+        for i, name in enumerate(labels3)
+        if str(name).split("/")[-1].endswith("_visual") is False
+        and "/table/" not in str(name)
+        and "/floor" not in str(name)
+        and "attachment_site" not in str(name)
+        and "2f85_pinch" not in str(name)
+    ]
+    assert table_ids
+    assert all(int(flags3[i]) & visible for i in table_ids)
+    assert robot_collision
+    assert all((int(flags3[i]) & visible) == 0 for i in robot_collision)
+
+    lab4 = NewtonFileSim(slalom_bundle, device="newton-cpu")
+    show_lab4(lab4.newton_model)
+    flags4 = np.asarray(lab4.newton_model.shape_flags.numpy(), dtype=np.int32)
+    labels4 = list(lab4.newton_model.shape_label)
+    box_ids = [i for i, name in enumerate(labels4) if "/box_" in str(name)]
+    assert box_ids
+    assert all(int(flags4[i]) & visible for i in box_ids)
