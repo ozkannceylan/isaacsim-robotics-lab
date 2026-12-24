@@ -126,7 +126,7 @@ def camera_from_points(points: np.ndarray) -> tuple[np.ndarray, float, float]:
     extent = float(max(np.max(maxs - mins), 0.9))
     # N=1 keeps the tighter 1.55 framing. Multi-env grids pull back so the
     # leftmost and rightmost corner robots stay inside the 960x540 frame.
-    dist = (1.55 * extent + 1.0) if extent <= 1.8 else (2.00 * extent + 1.4)
+    dist = (1.55 * extent + 1.0) if extent <= 1.8 else (2.65 * extent + 1.6)
     pos = center + np.array([0.72 * dist, -0.78 * dist, 0.48 * dist], dtype=np.float64)
     look = center - pos
     yaw = float(np.degrees(np.arctan2(look[1], look[0])))
