@@ -1,0 +1,89 @@
+<mujoco model="ur5e_port_probe">
+  <!-- Same UR5e chain as ur5e.xml with a table-contact probe. dt=0.001 for force control. -->
+  <compiler angle="radian" autolimits="true"/>
+  <option timestep="0.001" gravity="0 0 -9.81" integrator="RK4"/>
+
+  <default>
+    <joint damping="1.0" armature="0.01" limited="true"/>
+    <geom rgba="0.33 0.47 0.58 1" density="800"/>
+    <motor ctrllimited="true" ctrlrange="-180 180"/>
+  </default>
+
+  <worldbody>
+    <body name="base" pos="0 0 0">
+      <geom name="base_geom" type="cylinder" size="0.09 0.06" rgba="0.20 0.20 0.20 1"/>
+      <body name="shoulder" pos="0 0 0.1625" euler="0 0 0">
+        <joint name="shoulder_pan_joint" axis="0 0 1" range="-6.28318530718 6.28318530718"/>
+        <geom name="shoulder_geom" type="box" size="0.06 0.06 0.09"/>
+        <body name="upper_arm" pos="0 0 0" euler="1.57079632679 0 0">
+          <joint name="shoulder_lift_joint" axis="0 0 1" range="-6.28318530718 6.28318530718"/>
+          <geom name="upper_arm_geom" type="capsule" fromto="0 0 0 -0.425 0 0" size="0.055"/>
+          <body name="forearm" pos="-0.425 0 0" euler="0 0 0">
+            <joint name="elbow_joint" axis="0 0 1" range="-6.28318530718 6.28318530718"/>
+            <geom name="forearm_geom" type="capsule" fromto="0 0 0 -0.3922 0 0.1333" size="0.05"/>
+            <body name="wrist_1" pos="-0.3922 0 0.1333" euler="0 0 0">
+              <joint name="wrist_1_joint" axis="0 0 1" range="-6.28318530718 6.28318530718"/>
+              <geom name="wrist_1_geom" type="capsule" fromto="0 0 0 0 0 0.0997" size="0.045"/>
+              <body name="wrist_2" pos="0 0 0.0997" euler="1.57079632679 0 0">
+                <joint name="wrist_2_joint" axis="0 0 1" range="-6.28318530718 6.28318530718"/>
+                <geom name="wrist_2_geom" type="capsule" fromto="0 0 0 0 0 0.0996" size="0.04"/>
+                <body name="wrist_3" pos="0 0 0.0996" euler="-1.57079632679 0 0">
+                  <joint name="wrist_3_joint" axis="0 0 1" range="-6.28318530718 6.28318530718"/>
+                  <geom name="wrist_3_geom" type="capsule" fromto="0 0 0 0 0 0.135" size="0.035"/>
+                  <body name="tool0" pos="0 0 0.135">
+                    <geom name="tool0_geom" type="box" size="0.015 0.015 0.0675" rgba="0.20 0.20 0.20 1"/>
+                    <!-- Nonzero mass so Newton add_mjcf never rejects a zero-mass geom. -->
+                    <geom name="probe_tip" type="sphere" size="0.01" pos="0 0 0"
+                          contype="2" conaffinity="2" rgba="1 0.2 0.2 0.9" mass="0.001"/>
+                    <site name="tool_site" pos="0 0 0" size="0.012" rgba="1 0.2 0.2 1"/>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+
+  <!-- Same intra-arm excludes as ur5e.xml. Probe-table contact stays enabled. -->
+  <contact>
+    <exclude body1="base" body2="shoulder"/>
+    <exclude body1="base" body2="upper_arm"/>
+    <exclude body1="base" body2="forearm"/>
+    <exclude body1="base" body2="wrist_1"/>
+    <exclude body1="base" body2="wrist_2"/>
+    <exclude body1="base" body2="wrist_3"/>
+    <exclude body1="base" body2="tool0"/>
+    <exclude body1="shoulder" body2="upper_arm"/>
+    <exclude body1="shoulder" body2="forearm"/>
+    <exclude body1="shoulder" body2="wrist_1"/>
+    <exclude body1="shoulder" body2="wrist_2"/>
+    <exclude body1="shoulder" body2="wrist_3"/>
+    <exclude body1="shoulder" body2="tool0"/>
+    <exclude body1="upper_arm" body2="forearm"/>
+    <exclude body1="upper_arm" body2="wrist_1"/>
+    <exclude body1="upper_arm" body2="wrist_2"/>
+    <exclude body1="upper_arm" body2="wrist_3"/>
+    <exclude body1="upper_arm" body2="tool0"/>
+    <exclude body1="forearm" body2="wrist_1"/>
+    <exclude body1="forearm" body2="wrist_2"/>
+    <exclude body1="forearm" body2="wrist_3"/>
+    <exclude body1="forearm" body2="tool0"/>
+    <exclude body1="wrist_1" body2="wrist_2"/>
+    <exclude body1="wrist_1" body2="wrist_3"/>
+    <exclude body1="wrist_1" body2="tool0"/>
+    <exclude body1="wrist_2" body2="wrist_3"/>
+    <exclude body1="wrist_2" body2="tool0"/>
+    <exclude body1="wrist_3" body2="tool0"/>
+  </contact>
+
+  <actuator>
+    <motor name="motor1" joint="shoulder_pan_joint"/>
+    <motor name="motor2" joint="shoulder_lift_joint"/>
+    <motor name="motor3" joint="elbow_joint"/>
+    <motor name="motor4" joint="wrist_1_joint"/>
+    <motor name="motor5" joint="wrist_2_joint"/>
+    <motor name="motor6" joint="wrist_3_joint"/>
+  </actuator>
+</mujoco>

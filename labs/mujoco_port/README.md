@@ -1,0 +1,40 @@
+# MuJoCo Port: Newton UR5e Labs
+
+This lab ports the primitive UR5e cube-draw, table-force, and obstacle-slalom demos onto a local Newton 1.9 / MuJoCo Warp stack. The target machine is a Windows 11 laptop with an RTX 4050 Laptop GPU. The same controllers also run on a pure MuJoCo CPU backend, which is what the unit tests use when Newton is not installed.
+
+## What it contains
+
+- Self-contained primitive MJCF models in `models/`
+- Analytical UR5e kinematics, Jacobian, and gravity compensation in `src/kinematics.py`
+- Newton and MuJoCo backends in `src/runtime.py`
+- Three demos: cube draw, 5 N table trace, obstacle slalom
+- Optional headless `ViewerGL` capture in `src/capture.py`
+- A throughput sweep in `src/benchmark.py`
+
+## Run on the laptop
+
+```bash
+cd labs/mujoco_port
+python src/demo_cube_draw.py --backend newton --device auto --num-envs 16 --steps 2200
+python src/demo_force_table.py --backend newton --device auto --num-envs 1 --steps 26000
+python src/demo_obstacle_slalom.py --backend newton --device auto --num-envs 1
+python src/benchmark.py --num-envs 1,16,64,256
+```
+
+Recording is off unless `--record-dir` points at a directory outside the repository. Encode frames later with:
+
+```bash
+ffmpeg -y -framerate 30 -i frame_%05d.png -c:v libx264 -pix_fmt yuv420p -crf 20 -movflags +faststart out.mp4
+```
+
+## CPU verification
+
+```bash
+pytest labs/mujoco_port/tests/ -v
+python labs/mujoco_port/src/demo_cube_draw.py --backend mujoco --device cpu --num-envs 1 --no-render
+```
+
+## Docs
+
+- English: `docs/overview.md`
+- Turkish: `docs-turkish/genel-bakis.md`

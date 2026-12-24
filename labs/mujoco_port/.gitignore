@@ -1,0 +1,10 @@
+# Keep media/.gitkeep; ignore recorded frames and videos.
+media/*.mp4
+media/*.png
+media/*.jpg
+media/*.json
+media/*.csv
+media/frames/
+__pycache__/
+*.pyc
+.pytest_cache/
