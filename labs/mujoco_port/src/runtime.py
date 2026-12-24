@@ -387,6 +387,7 @@ def build_newton_scene(
         up_axis=newton.Axis.Z,
         collapse_fixed_joints=False,
         enable_self_collisions=True,
+        force_show_colliders=True,
     )
     robot.add_mjcf(xml_text, **add_kwargs)
 

@@ -124,8 +124,9 @@ def camera_from_points(points: np.ndarray) -> tuple[np.ndarray, float, float]:
     maxs = pts.max(axis=0)
     center = 0.5 * (mins + maxs)
     extent = float(max(np.max(maxs - mins), 0.9))
-    # 1.55 leaves margin around a centered 4x4 grid whose bases span 4.2 m.
-    dist = 1.55 * extent + 1.0
+    # N=1 keeps the tighter 1.55 framing. Multi-env grids pull back so the
+    # leftmost and rightmost corner robots stay inside the 960x540 frame.
+    dist = (1.55 * extent + 1.0) if extent <= 1.8 else (2.00 * extent + 1.4)
     pos = center + np.array([0.72 * dist, -0.78 * dist, 0.48 * dist], dtype=np.float64)
     look = center - pos
     yaw = float(np.degrees(np.arctan2(look[1], look[0])))
