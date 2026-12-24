@@ -42,7 +42,11 @@ See `docs/phase2_labs_1_2.md` for Lab 1 square draw, Lab 2 Menagerie UR5e cube d
 
 See `docs/phase3_labs_3_4.md` for Lab 3 UR5e + Robotiq 5 N hybrid force control and Lab 4 RRT* 4-box slalom. CUDA commands use `--device cuda` and fail loudly if Warp CUDA is missing.
 
+## Phase 4 Labs 5 and 6
+
+See `docs/phase4_labs_5_6.md` for Lab 5 UR5e + Robotiq pick-and-place and Lab 6 dual UR5e coordinated approach and cooperative carry. CUDA commands use `--device cuda` and fail loudly if Warp CUDA is missing.
+
 ## Docs
 
-- English: `docs/overview.md`, `docs/phase2_labs_1_2.md`, `docs/phase3_labs_3_4.md`
-- Turkish: `docs-turkish/genel-bakis.md`, `docs-turkish/faz2_lab_1_2.md`, `docs-turkish/faz3_lab_3_4.md`
+- English: `docs/overview.md`, `docs/phase2_labs_1_2.md`, `docs/phase3_labs_3_4.md`, `docs/phase4_labs_5_6.md`
+- Turkish: `docs-turkish/genel-bakis.md`, `docs-turkish/faz2_lab_1_2.md`, `docs-turkish/faz3_lab_3_4.md`, `docs-turkish/faz4_lab_5_6.md`

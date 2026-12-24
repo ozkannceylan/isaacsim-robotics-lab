@@ -73,6 +73,10 @@ def is_static_scene_shape(label: str | None) -> bool:
         return True
     if "/box_" in text or leaf.startswith("box_"):
         return True
+    if leaf in {"box", "box_geom", "grasp_box", "target_pad", "target_geom", "target_zone"}:
+        return True
+    if "/box/" in text or "/grasp_box/" in text or "/target_pad/" in text:
+        return True
     return False
 
 

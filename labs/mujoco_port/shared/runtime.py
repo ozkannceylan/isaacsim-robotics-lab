@@ -199,7 +199,9 @@ class NewtonSim:
         self.nconmax = int(bundle.nconmax)
         self.overflow_count = 0
         mj_model = getattr(self.solver, "mj_model", None)
-        self.dt = float(bundle.mj_model.opt.timestep if mj_model is None else mj_model.opt.timestep)
+        # Newton may leave the compiled solver at its 0.002 s default. The
+        # control loop and MJCF both use the bundle timestep.
+        self.dt = float(bundle.mj_model.opt.timestep)
         if mj_model is not None:
             mj_model.opt.timestep = self.dt
             mj_model.geom_gap[:] = 0.0
@@ -208,6 +210,9 @@ class NewtonSim:
             gap = mjw_model.geom_gap
             if hasattr(gap, "fill_"):
                 gap.fill_(0.0)
+        timestep = getattr(getattr(mjw_model, "opt", None), "timestep", None)
+        if timestep is not None and hasattr(timestep, "fill_"):
+            timestep.fill_(self.dt)
         self.reset()
 
     def reset(self, qpos: np.ndarray | None = None, qvel: np.ndarray | None = None) -> None:
