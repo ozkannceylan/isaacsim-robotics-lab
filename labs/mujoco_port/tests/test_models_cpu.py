@@ -17,6 +17,10 @@ if str(SRC_DIR) not in sys.path:
 from runtime import (  # noqa: E402
     MODELS_DIR,
     MujocoCpuBackend,
+    label_matches,
+    make_backend,
+    parse_mjcf_option,
+    resolve_backend,
     resolve_device,
     resolve_mjcf_with_includes,
 )
@@ -49,12 +53,20 @@ def test_robot_models_have_no_floor_plane() -> None:
 
 
 def test_scene_include_inlining_keeps_one_table() -> None:
-    """Inlining keeps the table and expands the robot chain."""
+    """Inlining keeps the table, robot defaults, timestep, and contact excludes."""
     xml = resolve_mjcf_with_includes(MODELS_DIR / "scene_table.xml")
     assert "shoulder_pan_joint" in xml
     assert "table_top" in xml
     assert "probe_tip" in xml
     assert xml.count("<include") == 0
+    assert "<default>" in xml
+    assert xml.count("<exclude") == 28
+    timestep, integrator = parse_mjcf_option(xml)
+    assert timestep == 0.001
+    assert integrator == "RK4"
+    model = mujoco.MjModel.from_xml_string(xml)
+    assert model.opt.timestep == 0.001
+    assert model.nexclude == 28
 
 
 def test_cpu_backend_steps_without_nan() -> None:
@@ -76,12 +88,94 @@ def test_probe_force_is_zero_in_free_space() -> None:
     assert reading.ok
     assert reading.source == "mj_contactForce"
     assert float(reading.force_n[0]) == 0.0
+    assert backend.datas[0].ncon == 0
+
+
+def test_probe_force_is_positive_on_table_contact() -> None:
+    """A pressed probe reports a positive upward contact force."""
+    from kinematics import Q_HOME, home_rotation, solve_ik
+
+    backend = MujocoCpuBackend(MODELS_DIR / "scene_table.xml", num_envs=1, add_ground=True)
+    q, ok, _err = solve_ik(
+        np.array([0.40, -0.12, 0.175]),
+        q_init=Q_HOME,
+        rot_des=home_rotation(),
+        max_iter=120,
+    )
+    assert ok
+    backend.reset(q)
+    assert backend.datas[0].ncon >= 1
+    reading = backend.read_force()
+    assert reading.ok
+    assert float(reading.force_n[0]) > 1.0
+
+
+def test_free_space_self_contacts_are_excluded() -> None:
+    """Arm self-contacts stay at zero at home and along a short cube path."""
+    from demo_cube_draw import build_cube_joint_trajectory
+    from kinematics import Q_HOME, home_rotation
+
+    backend = MujocoCpuBackend(MODELS_DIR / "ur5e.xml", num_envs=1, add_ground=False)
+    backend.reset(Q_HOME)
+    assert backend.datas[0].ncon == 0
+    _targets, joints = build_cube_joint_trajectory(60, home_rotation())
+    for q in joints:
+        backend.reset(q)
+        assert backend.datas[0].ncon == 0
+
+
+def test_newton_label_suffix_matching() -> None:
+    """Newton path labels match the MJCF name or a unique ``name_<index>`` suffix."""
+    assert label_matches("probe_tip", "probe_tip")
+    assert label_matches("world/robot/probe_tip_13", "probe_tip")
+    assert label_matches("table_top_4", "table_top")
+    assert label_matches("obs1_4", "obs1")
+    assert not label_matches("obs10", "obs1")
+    assert not label_matches("probe_tip_extra", "probe_tip")
 
 
 def test_resolve_device_cpu_and_auto_fallback() -> None:
-    """Device probing never raises when CUDA is absent."""
+    """Device probing never raises for auto, and explicit CUDA fails loudly."""
     assert resolve_device("cpu") == "cpu"
     assert resolve_device("auto") in {"cpu", "cuda"}
+    if resolve_device("auto") == "cpu":
+        try:
+            resolve_device("cuda")
+        except RuntimeError as exc:
+            assert "CUDA" in str(exc)
+        else:
+            raise AssertionError("resolve_device('cuda') must raise when CUDA is unavailable")
+
+
+def test_explicit_newton_backend_raises_when_missing() -> None:
+    """An explicit Newton request raises instead of falling back to CPU."""
+    try:
+        import newton  # noqa: F401
+    except ImportError:
+        try:
+            resolve_backend("newton")
+        except RuntimeError as exc:
+            assert "Newton" in str(exc)
+        else:
+            raise AssertionError("resolve_backend('newton') must raise when Newton is missing")
+    else:
+        assert resolve_backend("newton") == "newton"
+
+
+def test_cpu_multi_env_uses_mujoco_backend() -> None:
+    """CPU batches with more than one world run on the MuJoCo backend."""
+    backend = make_backend(
+        MODELS_DIR / "ur5e.xml",
+        backend="mujoco",
+        device="cpu",
+        num_envs=2,
+        add_ground=True,
+    )
+    assert backend.name == "mujoco"
+    assert backend.num_envs == 2
+    backend.reset(np.repeat(np.array([[-1.57, -1.57, 1.57, -1.57, -1.57, 0.0]]), 2, axis=0))
+    backend.step(np.zeros((2, 6)))
+    assert backend.get_q().shape == (2, 6)
 
 
 def test_source_modules_parse() -> None:

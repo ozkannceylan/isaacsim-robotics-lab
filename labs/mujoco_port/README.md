@@ -15,8 +15,8 @@ This lab ports the primitive UR5e cube-draw, table-force, and obstacle-slalom de
 
 ```bash
 cd labs/mujoco_port
-python src/demo_cube_draw.py --backend newton --device auto --num-envs 16 --steps 1500
-python src/demo_force_table.py --backend newton --device auto --num-envs 1
+python src/demo_cube_draw.py --backend newton --device auto --num-envs 16 --steps 2200
+python src/demo_force_table.py --backend newton --device auto --num-envs 1 --steps 26000
 python src/demo_obstacle_slalom.py --backend newton --device auto --num-envs 1
 python src/benchmark.py --num-envs 1,16,64,256
 ```

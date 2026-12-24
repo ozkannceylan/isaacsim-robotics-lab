@@ -15,9 +15,28 @@ if str(SRC_DIR) not in sys.path:
 
 from benchmark import serialize_results  # noqa: E402
 from capture import draw_hud_overlay, warp_frame_to_rgb  # noqa: E402
-from demo_cube_draw import run_cube_draw  # noqa: E402
+from demo_cube_draw import (  # noqa: E402
+    CUBE_EDGES,
+    CUBE_SIDE,
+    cube_draw_path,
+    cube_vertices,
+    run_cube_draw,
+)
 from demo_force_table import run_force_table  # noqa: E402
 from demo_obstacle_slalom import run_obstacle_slalom  # noqa: E402
+
+
+def test_cube_path_segments_are_cube_edges() -> None:
+    """Every drawn segment is a cube edge, and the walk is closed."""
+    path = cube_draw_path()
+    assert path[0] == path[-1]
+    verts = cube_vertices()
+    covered = set()
+    for a, b in zip(path[:-1], path[1:]):
+        length = float(np.linalg.norm(verts[a] - verts[b]))
+        assert abs(length - CUBE_SIDE) < 1e-9
+        covered.add(frozenset((a, b)))
+    assert covered == CUBE_EDGES
 
 
 def test_cube_draw_rmse_gate() -> None:
@@ -26,10 +45,24 @@ def test_cube_draw_rmse_gate() -> None:
         backend="mujoco",
         device="cpu",
         num_envs=1,
-        steps=1500,
+        steps=2200,
         record_dir=None,
     )
     assert metrics["rmse_mm"] < 10.0
+
+
+def test_cube_draw_multi_env_gates() -> None:
+    """Phase-shifted cube draws stay under the RMSE gate for 2 and 16 envs."""
+    for num_envs in (2, 16):
+        metrics = run_cube_draw(
+            backend="mujoco",
+            device="cpu",
+            num_envs=num_envs,
+            steps=2200,
+            record_dir=None,
+        )
+        assert metrics["rmse_mm"] < 10.0
+        assert metrics["max_error_mm"] < 40.0
 
 
 def test_force_table_regulation_gate() -> None:
@@ -38,7 +71,7 @@ def test_force_table_regulation_gate() -> None:
         backend="mujoco",
         device="cpu",
         num_envs=1,
-        steps=9000,
+        steps=26000,
         record_dir=None,
     )
     assert metrics["contact_established"]
@@ -57,7 +90,10 @@ def test_obstacle_slalom_clearance_gate() -> None:
     )
     assert metrics["obstacle_contact_count"] == 0
     assert metrics["min_obstacle_clearance_m"] > 0.0
+    assert np.isfinite(metrics["min_obstacle_clearance_m"])
     assert metrics["joint_tracking_rms_rad"] < 0.05
+    assert metrics["table_contact_count"] == 0
+    assert metrics["floor_contact_count"] == 0
 
 
 def test_hud_overlay_and_frame_conversion() -> None:

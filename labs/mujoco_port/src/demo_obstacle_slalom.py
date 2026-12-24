@@ -16,7 +16,7 @@ if str(_SRC) not in sys.path:
 
 from capture import maybe_create_recorder
 from kinematics import Q_HOME, fk_tool0, gravity_torque, pd_gravity_torque, solve_ik
-from runtime import MODELS_DIR, MujocoCpuBackend, make_backend, resolve_backend, resolve_device
+from runtime import MODELS_DIR, MujocoCpuBackend, make_backend, resolve_backend, resolve_device, write_metrics
 
 # 0.46 m keeps the forearm above the 0.315 m table at the far waypoints.
 # A 0.42 m weave is reachable, but table-free IK disappears on the last north knots.
@@ -351,6 +351,7 @@ def run_obstacle_slalom(
     height: int = 540,
     fps: int = 30,
     metrics_out: Path | None = None,
+    overwrite: bool = False,
 ) -> dict:
     """Plan and execute the obstacle slalom, reporting clearance and tracking."""
     resolved_backend = resolve_backend(backend)
@@ -358,8 +359,8 @@ def run_obstacle_slalom(
     q_traj, waypoints = plan_slalom_trajectory()
     sim = make_backend(
         MODELS_DIR / "scene_obstacles.xml",
-        backend=resolved_backend,
-        device=resolved_device,
+        backend=backend,
+        device=device,
         num_envs=num_envs,
         add_ground=True,
     )
@@ -383,13 +384,16 @@ def run_obstacle_slalom(
         height=height,
         fps=fps,
         title="UR5e obstacle slalom",
-        backend=resolved_backend,
+        backend=sim.name,
         device=resolved_device,
         num_envs=num_envs,
+        overwrite=overwrite,
     )
     record_every = max(int(round(1.0 / (fps * sim.dt))), 1)
 
     contact_count = 0
+    table_contacts = 0
+    floor_contacts = 0
     min_clear = float("inf")
     track_err = []
     t0 = time.perf_counter()
@@ -403,7 +407,13 @@ def run_obstacle_slalom(
         tau = np.clip(tau, -180.0, 180.0)
         sim.step(tau)
         contact_count += sim.obstacle_contact_count()
-        min_clear = min(min_clear, sim.min_obstacle_clearance())
+        support = sim.support_contact_counts()
+        table_contacts += int(support["table"])
+        floor_contacts += int(support["floor"])
+        clearance = sim.min_obstacle_clearance()
+        if not np.isfinite(clearance):
+            raise RuntimeError("Obstacle clearance is not finite")
+        min_clear = min(min_clear, clearance)
         track_err.append(sim.get_q() - q_des_batch)
         if recorder is not None and step % record_every == 0:
             handles = sim.newton_handles()
@@ -426,21 +436,21 @@ def run_obstacle_slalom(
     err = np.asarray(track_err, dtype=np.float64)
     rms = float(np.sqrt(np.mean(np.square(err))))
     metrics = {
-        "backend": resolved_backend,
+        "backend": sim.name,
         "device": resolved_device,
         "num_envs": int(num_envs),
         "steps": int(len(q_exec)),
         "min_obstacle_clearance_m": float(min_clear),
         "obstacle_contact_count": int(contact_count),
+        "table_contact_count": int(table_contacts),
+        "floor_contact_count": int(floor_contacts),
         "joint_tracking_rms_rad": rms,
         "elapsed_s": elapsed,
         "waypoints": waypoints.tolist(),
         "ee_start": fk_tool0(q_traj[0])[0].tolist(),
         "ee_end": fk_tool0(q_traj[-1])[0].tolist(),
     }
-    if metrics_out is not None:
-        Path(metrics_out).write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-    print(json.dumps(metrics, indent=2))
+    write_metrics(metrics, metrics_out)
     return metrics
 
 
@@ -457,6 +467,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fps", type=int, default=30)
     parser.add_argument("--metrics-out", type=Path, default=None)
     parser.add_argument("--no-render", action="store_true", help="Skip ViewerGL capture.")
+    parser.add_argument("--overwrite", action="store_true", help="Replace existing frame PNGs.")
     return parser
 
 
@@ -474,6 +485,7 @@ def main(argv: list[str] | None = None) -> dict:
         height=args.height,
         fps=args.fps,
         metrics_out=args.metrics_out,
+        overwrite=args.overwrite,
     )
 
 

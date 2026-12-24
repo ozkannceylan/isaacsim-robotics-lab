@@ -1,5 +1,6 @@
 """Analytical UR5e kinematics and gravity matching the primitive MJCF chain.
 
+The math is NumPy. Torch tensors are accepted and copied to the host.
 All transforms are copied from ``models/ur5e.xml``. No Pinocchio dependency.
 """
 
@@ -256,21 +257,53 @@ def gravity_torque(q: np.ndarray | torch.Tensor) -> np.ndarray:
 
 
 def _rotation_error(rot_des: np.ndarray, rot_cur: np.ndarray) -> np.ndarray:
-    """World-frame orientation error as a rotation vector."""
-    rot_err = rot_des @ rot_cur.T
-    cos_theta = float(np.clip((np.trace(rot_err) - 1.0) * 0.5, -1.0, 1.0))
-    theta = math.acos(cos_theta)
-    if theta < 1e-8:
+    """World-frame orientation error as a rotation vector.
+
+    Uses a quaternion logarithm so the result stays finite near 180 degrees.
+    """
+    rot_err = np.asarray(rot_des, dtype=np.float64) @ np.asarray(rot_cur, dtype=np.float64).T
+    quat = _matrix_to_quat_wxyz(rot_err)
+    if quat[0] < 0.0:
+        quat = -quat
+    vec_norm = float(np.linalg.norm(quat[1:]))
+    if vec_norm < 1e-12:
         return np.zeros(3, dtype=np.float64)
-    skew = np.array(
-        [
-            rot_err[2, 1] - rot_err[1, 2],
-            rot_err[0, 2] - rot_err[2, 0],
-            rot_err[1, 0] - rot_err[0, 1],
-        ],
-        dtype=np.float64,
-    )
-    return (theta / (2.0 * math.sin(theta))) * skew
+    angle = 2.0 * math.atan2(vec_norm, float(quat[0]))
+    return (angle / vec_norm) * quat[1:]
+
+
+def _matrix_to_quat_wxyz(rot: np.ndarray) -> np.ndarray:
+    """Convert a rotation matrix to a unit quaternion ``(w, x, y, z)``."""
+    m = np.asarray(rot, dtype=np.float64)
+    trace = float(np.trace(m))
+    if trace > 0.0:
+        scale = math.sqrt(trace + 1.0) * 2.0
+        quat = np.array(
+            [0.25 * scale, (m[2, 1] - m[1, 2]) / scale, (m[0, 2] - m[2, 0]) / scale, (m[1, 0] - m[0, 1]) / scale],
+            dtype=np.float64,
+        )
+    elif m[0, 0] > m[1, 1] and m[0, 0] > m[2, 2]:
+        scale = math.sqrt(1.0 + m[0, 0] - m[1, 1] - m[2, 2]) * 2.0
+        quat = np.array(
+            [(m[2, 1] - m[1, 2]) / scale, 0.25 * scale, (m[0, 1] + m[1, 0]) / scale, (m[0, 2] + m[2, 0]) / scale],
+            dtype=np.float64,
+        )
+    elif m[1, 1] > m[2, 2]:
+        scale = math.sqrt(1.0 + m[1, 1] - m[0, 0] - m[2, 2]) * 2.0
+        quat = np.array(
+            [(m[0, 2] - m[2, 0]) / scale, (m[0, 1] + m[1, 0]) / scale, 0.25 * scale, (m[1, 2] + m[2, 1]) / scale],
+            dtype=np.float64,
+        )
+    else:
+        scale = math.sqrt(1.0 + m[2, 2] - m[0, 0] - m[1, 1]) * 2.0
+        quat = np.array(
+            [(m[1, 0] - m[0, 1]) / scale, (m[0, 2] + m[2, 0]) / scale, (m[1, 2] + m[2, 1]) / scale, 0.25 * scale],
+            dtype=np.float64,
+        )
+    norm = float(np.linalg.norm(quat))
+    if norm < 1e-12:
+        return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    return quat / norm
 
 
 def dls_ik_step(
@@ -333,9 +366,13 @@ def solve_ik(
         if err_norm < tol and ori_ok:
             return q, True, err_norm
         q = dls_ik_step(q, pos_des, rot_des=rot_des, damping=damping, max_dq=max_dq)
-    pos_cur, _ = fk_tool0(q)
+    pos_cur, rot_cur = fk_tool0(q)
     err_norm = float(np.linalg.norm(np.asarray(pos_des) - pos_cur))
-    return q, err_norm < max(tol * 10.0, 2e-3), err_norm
+    pos_ok = err_norm < max(tol * 10.0, 2e-3)
+    ori_ok = True
+    if rot_des is not None:
+        ori_ok = float(np.linalg.norm(_rotation_error(rot_des, rot_cur))) < 2e-2
+    return q, bool(pos_ok and ori_ok), err_norm
 
 
 def solve_ik_batch(

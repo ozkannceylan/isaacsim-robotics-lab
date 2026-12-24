@@ -15,8 +15,10 @@ if str(SRC_DIR) not in sys.path:
 
 from kinematics import (  # noqa: E402
     Q_HOME,
+    _rotation_error,
     fk_tool0,
     gravity_torque,
+    home_rotation,
     jacobian_tool0,
     solve_ik,
 )
@@ -98,3 +100,30 @@ def test_batched_jacobian_shape() -> None:
     batch = np.stack([Q_HOME, Q_HOME + 0.1], axis=0)
     jac = np.asarray(jacobian_tool0(batch))
     assert jac.shape == (2, 6, 6)
+
+
+def test_rotation_error_stays_finite_near_pi() -> None:
+    """A 180 degree orientation error stays finite and near pi."""
+    rot_cur = np.eye(3)
+    rot_des = np.diag([1.0, -1.0, -1.0])
+    err = _rotation_error(rot_des, rot_cur)
+    assert np.all(np.isfinite(err))
+    assert abs(float(np.linalg.norm(err)) - np.pi) < 1e-6
+
+
+def test_solve_ik_rejects_wrong_orientation() -> None:
+    """IK success requires the requested tool orientation, not position alone."""
+    target = np.array([0.45, 0.0, 0.45], dtype=np.float64)
+    q_pos, pos_ok, pos_err = solve_ik(target, q_init=Q_HOME, rot_des=None, max_iter=120)
+    assert pos_ok
+    assert pos_err < 1e-3
+    _pos, rot = fk_tool0(q_pos)
+    assert float(np.linalg.norm(_rotation_error(home_rotation(), rot))) > 0.2
+    _q_sol, ok, err = solve_ik(
+        target,
+        q_init=q_pos,
+        rot_des=home_rotation(),
+        max_iter=0,
+    )
+    assert err < 1e-3
+    assert not ok
