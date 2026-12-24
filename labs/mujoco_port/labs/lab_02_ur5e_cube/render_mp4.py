@@ -15,6 +15,13 @@ LAB_DIR = Path(__file__).resolve().parents[2]
 if str(LAB_DIR) not in sys.path:
     sys.path.insert(0, str(LAB_DIR))
 
+from shared.ffmpeg_encode import encode_mp4  # noqa: E402
+
+LAB2_N1_LOOK_AT = np.array([0.15, 0.10, 0.40], dtype=np.float64)
+# About 1.46 m from the look-at point, inside the requested 1.2-1.8 m band.
+LAB2_N1_CAMERA_OFFSET = np.array([0.80, -1.00, 0.55], dtype=np.float64)
+VIEW_FOV_DEG = 45.0
+
 
 def _assert_wgl_safe() -> None:
     """Refuse mixed WGL backends in one process."""
@@ -73,37 +80,82 @@ def env_origins(num_envs: int, spacing: tuple[float, float, float]) -> np.ndarra
     return np.asarray(origins, dtype=np.float64)
 
 
-def encode_mp4(frames: list[np.ndarray], output: Path, fps: int = 30) -> None:
-    """Encode RGB frames as H.264 yuv420p."""
-    import subprocess
-    import tempfile
+def camera_pose_from_lookat(pos: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """Return camera position, pitch deg, yaw deg for Newton ``set_camera``."""
+    pos_arr = np.asarray(pos, dtype=np.float64).reshape(3)
+    target_arr = np.asarray(target, dtype=np.float64).reshape(3)
+    front = target_arr - pos_arr
+    norm = float(np.linalg.norm(front))
+    if norm < 1e-9:
+        raise ValueError("camera position and look-at target must differ")
+    front = front / norm
+    pitch = float(np.degrees(np.arcsin(np.clip(front[2], -1.0, 1.0))))
+    yaw = float(np.degrees(np.arctan2(front[1], front[0])))
+    return pos_arr, pitch, yaw
 
-    from PIL import Image
 
-    output = Path(output)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="lab02_frames_") as tmp:
-        tmp_dir = Path(tmp)
-        for i, rgb in enumerate(frames):
-            Image.fromarray(np.asarray(rgb, dtype=np.uint8)).save(tmp_dir / f"frame_{i:05d}.png")
-        subprocess.run(
-            [
-                "ffmpeg",
-                "-y",
-                "-framerate",
-                str(int(fps)),
-                "-i",
-                str(tmp_dir / "frame_%05d.png"),
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-movflags",
-                "+faststart",
-                str(output),
-            ],
-            check=True,
-        )
+def _points_fit_frame(
+    points: np.ndarray,
+    cam_pos: np.ndarray,
+    target: np.ndarray,
+    width: int,
+    height: int,
+    fov_deg: float,
+    margin: float = 0.90,
+) -> bool:
+    """Return True if every point projects inside the frame with margin."""
+    front = target - cam_pos
+    front = front / max(float(np.linalg.norm(front)), 1e-9)
+    up_world = np.array([0.0, 0.0, 1.0])
+    right = np.cross(front, up_world)
+    if float(np.linalg.norm(right)) < 1e-8:
+        right = np.array([1.0, 0.0, 0.0])
+    right = right / float(np.linalg.norm(right))
+    up = np.cross(right, front)
+    up = up / float(np.linalg.norm(up))
+    rel = points - cam_pos.reshape(1, 3)
+    depth = rel @ front
+    if np.any(depth <= 0.05):
+        return False
+    x_cam = rel @ right
+    y_cam = rel @ up
+    tan_v = float(np.tan(np.radians(fov_deg) * 0.5)) * margin
+    tan_h = tan_v * (float(width) / float(height))
+    return bool(np.all(np.abs(x_cam) <= tan_h * depth) and np.all(np.abs(y_cam) <= tan_v * depth))
+
+
+def lab2_camera_pose(
+    num_envs: int,
+    spacing: tuple[float, float, float],
+    width: int = 960,
+    height: int = 540,
+) -> tuple[np.ndarray, float, float]:
+    """Frame one UR5e tightly, or fit the full replicate grid with margin."""
+    if int(num_envs) <= 1:
+        return camera_pose_from_lookat(LAB2_N1_LOOK_AT + LAB2_N1_CAMERA_OFFSET, LAB2_N1_LOOK_AT)
+    origins = env_origins(int(num_envs), spacing)
+    robot_margin = 0.95
+    points = []
+    for origin in origins:
+        for dx in (-robot_margin, robot_margin):
+            for dy in (-robot_margin, robot_margin):
+                for z in (0.0, 1.15):
+                    points.append(origin + np.array([dx, dy, z], dtype=np.float64))
+    pts = np.asarray(points, dtype=np.float64)
+    target = 0.5 * (pts.min(axis=0) + pts.max(axis=0))
+    offset_dir = np.array([0.55, -0.72, 0.42], dtype=np.float64)
+    offset_dir = offset_dir / float(np.linalg.norm(offset_dir))
+    lo, hi = 2.0, 40.0
+    best = hi
+    for _ in range(24):
+        mid = 0.5 * (lo + hi)
+        cam_pos = target + offset_dir * mid
+        if _points_fit_frame(pts, cam_pos, target, width, height, VIEW_FOV_DEG):
+            best = mid
+            hi = mid
+        else:
+            lo = mid
+    return camera_pose_from_lookat(target + offset_dir * best, target)
 
 
 def render_recording(record: Path, output: Path, width: int = 960, height: int = 540) -> Path:
@@ -152,6 +204,11 @@ def render_recording(record: Path, output: Path, width: int = 960, height: int =
         ) from exc
     if hasattr(viewer, "set_model"):
         viewer.set_model(model)
+    cam_pos, pitch, yaw = lab2_camera_pose(num_envs, spacing, width=width, height=height)  # type: ignore[arg-type]
+    if hasattr(viewer, "set_camera"):
+        import warp as wp
+
+        viewer.set_camera(pos=wp.vec3(*[float(v) for v in cam_pos]), pitch=pitch, yaw=yaw)
     origins = env_origins(num_envs, spacing)  # type: ignore[arg-type]
     starts, ends = cube_wireframe_segments(center, side)
     frames: list[np.ndarray] = []
@@ -196,7 +253,7 @@ def render_recording(record: Path, output: Path, width: int = 960, height: int =
             viewer.close()
     if not frames:
         raise RuntimeError("No frames captured from the Lab 2 recording")
-    encode_mp4(frames, output)
+    encode_mp4(frames, output, prefix="lab02_frames_")
     return Path(output)
 
 

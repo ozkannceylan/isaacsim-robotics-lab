@@ -38,6 +38,8 @@ python labs/mujoco_port/labs/lab_02_ur5e_cube/benchmark.py --device cuda \
 
 `--render-mp4` starts a second process that reads the `.npz` and uses ViewerGL only. Do not import `mujoco.Renderer` in that process.
 
+Newton 1.9 `ViewerGL.set_camera(pos, pitch, yaw)` takes pitch and yaw in degrees. Lab 1 looks at `[0.15, 0.15, 0.0]` from offset `[0.55, -0.85, 0.70]` and draws the square wire. The two-link capsules have no MJCF class, so Newton loads them as hidden colliders; the replay sets `ShapeFlags.VISIBLE` before capture. Lab 2 N=1 looks at `[0.15, 0.10, 0.40]` from offset `[0.80, -1.00, 0.55]` (about 1.46 m). Lab 2 N>1 searches camera distance along `[0.55, -0.72, 0.42]` until the `1.4 m` grid plus a `0.95 m` robot margin fits a 45 degree FOV at 960x540. `FFMPEG_BIN` and `FFMPEG_CODEC` override the encoder (`libx264` by default; Windows `.cmd`/`.bat` shims go through `cmd /c`).
+
 ## VM CPU results
 
 Measured on the Cloud Agent VM (`solver_mode=mujoco_cpu`, no CUDA driver):
@@ -47,7 +49,7 @@ Measured on the Cloud Agent VM (`solver_mode=mujoco_cpu`, no CUDA driver):
 | Lab 1 square | 0.009 mm | 0.072 Nm | n/a | 0 |
 | Lab 2 N=1 cube | 0.262 mm | 19.33 Nm | 0 | 0 |
 
-`pytest labs/mujoco_port/tests/test_lab01_lab02.py -v --durations=10`: **12 passed, 4 skipped**, 6.60 s. Slowest calls: two-link Newton CTRL_DIRECT 1.95 s, UR5e Newton CTRL_DIRECT 1.49 s, Lab 2 CPU N=1 1.19 s. The four skips are the CUDA gates, each with reason `CUDA Warp is unavailable`. Lab 2 now uses the closed 16-segment cube walk, so the CPU N=1 run is 8001 steps.
+`pytest labs/mujoco_port/tests/test_lab01_lab02.py -v --durations=10`: **15 passed, 4 skipped**, 7.05 s. Slowest calls: two-link Newton CTRL_DIRECT 2.21 s, UR5e Newton CTRL_DIRECT 1.42 s, Lab 2 CPU N=1 1.19 s. The four skips are the CUDA gates, each with reason `CUDA Warp is unavailable`. Lab 2 now uses the closed 16-segment cube walk, so the CPU N=1 run is 8001 steps. `NewtonBatchSim.actuator_force` copies `mjw_data.qfrc_actuator` once when that field exists.
 
 CPU diagnostic log from this VM (`build_ur5e_scene` + home pose):
 

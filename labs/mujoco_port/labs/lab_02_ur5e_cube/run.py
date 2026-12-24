@@ -308,6 +308,15 @@ class NewtonBatchSim:
         return raw[:, : self.bundle.mj_model.nv]
 
     def actuator_force(self) -> np.ndarray:
+        """Return per-env actuator generalized forces, shape ``(num_envs, nv)``."""
+        nv = int(self.bundle.mj_model.nv)
+        mjw_data = getattr(self.solver, "mjw_data", None)
+        qfrc = getattr(mjw_data, "qfrc_actuator", None) if mjw_data is not None else None
+        if qfrc is not None and hasattr(qfrc, "numpy"):
+            arr = np.asarray(qfrc.numpy(), dtype=np.float64)
+            if arr.ndim == 1:
+                arr = arr.reshape(self.num_envs, -1)
+            return arr.reshape(self.num_envs, -1)[:, :nv]
         forces = []
         mj_model = self.solver.mj_model
         mj_data = self.solver.mj_data

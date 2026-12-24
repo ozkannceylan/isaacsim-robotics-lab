@@ -15,9 +15,11 @@ Bu not, iki eklemli kare çizimi ile Menagerie UR5e küp çizimini kapsar. Aşa�
 
 İngilizce nottaki komutların aynısı kullanılır: `docs/phase2_labs_1_2.md`.
 
+`ViewerGL.set_camera` yunus ve sapmayı derece olarak alır. Lab 1 `[0.15, 0.15, 0.0]` noktasına `[0.55, -0.85, 0.70]` ofsetinden bakar. Lab 2 N=1 `[0.15, 0.10, 0.40]` noktasına yaklaşık 1.46 m uzaklıktan bakar. N=16 kamera mesafesi `1.4 m` ızgara ve `0.95 m` kenar payı 960x540 kareye sığacak şekilde seçilir. `FFMPEG_BIN` ve `FFMPEG_CODEC` kodlayıcıyı değiştirir.
+
 ## VM CPU sonuçları
 
-`pytest labs/mujoco_port/tests/test_lab01_lab02.py -v --durations=10`: 12 geçti, 4 atlandı, 6.60 s. Atlananlar CUDA kapılarıdır. Lab 2 kapalı 16 parçalı küp yürüyüşünü kullanır; CPU N=1 koşusu 8001 adımdır. RMS 0.262 mm, tepe tork 19.33 Nm.
+`pytest labs/mujoco_port/tests/test_lab01_lab02.py -v --durations=10`: 15 geçti, 4 atlandı, 7.05 s. Atlananlar CUDA kapılarıdır. Lab 2 kapalı 16 parçalı küp yürüyüşünü kullanır; CPU N=1 koşusu 8001 adımdır. RMS 0.262 mm, tepe tork 19.33 Nm.
 
 Ham tanı çıktısı:
 

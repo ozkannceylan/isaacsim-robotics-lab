@@ -256,7 +256,7 @@ def test_lab2_cuda_n1_cube_gate() -> None:
 @pytest.mark.skipif(not menagerie_available(), reason="Menagerie UR5e is not installed")
 def test_lab2_cuda_n16_cube_gate() -> None:
     """Lab 2 CUDA N=16 tracking gate."""
-    payload = run_lab2(device="cuda", num_envs=16)
+    payload = run_lab2(device="cuda", num_envs=16, graphed=1)
     assert payload["solver_mode"] == "mujoco_warp"
     assert payload["overflow_count"] == 0
     assert payload["rms_mm"] < 2.0
@@ -367,6 +367,99 @@ def test_render_modules_never_import_mujoco_renderer() -> None:
                 if path.name == "run.py":
                     assert "ViewerGL" not in names
                     assert module != "newton.viewer"
+
+
+def test_batch_actuator_force_reads_mjw_qfrc_directly() -> None:
+    """GPU actuator force uses one ``qfrc_actuator`` host copy, not per-world sync."""
+    from types import SimpleNamespace
+
+    from labs.lab_02_ur5e_cube.run import NewtonBatchSim
+
+    raw = np.arange(24, dtype=np.float32).reshape(2, 12)
+
+    class _Field:
+        def numpy(self) -> np.ndarray:
+            return raw
+
+    fake = SimpleNamespace(
+        num_envs=2,
+        bundle=SimpleNamespace(mj_model=SimpleNamespace(nv=6)),
+        solver=SimpleNamespace(mjw_data=SimpleNamespace(qfrc_actuator=_Field())),
+    )
+
+    def _no_sync(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("actuator_force must not call get_data_into when qfrc_actuator exists")
+
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        import mujoco_warp
+
+        monkeypatch.setattr(mujoco_warp, "get_data_into", _no_sync)
+        forces = NewtonBatchSim.actuator_force(fake)
+    finally:
+        monkeypatch.undo()
+    assert forces.shape == (2, 6)
+    assert np.allclose(forces, raw[:, :6])
+
+
+def test_ffmpeg_command_honors_env_and_windows_shim(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ffmpeg binary and codec come from env, and Windows shims use ``cmd /c``."""
+    from shared.ffmpeg_encode import encode_mp4, ffmpeg_command
+
+    monkeypatch.setenv("FFMPEG_BIN", "tools/ffmpeg.cmd")
+    monkeypatch.setenv("FFMPEG_CODEC", "h264_nvenc")
+    monkeypatch.setattr("shared.ffmpeg_encode.os.name", "nt")
+    cmd = ffmpeg_command(Path("frame_%05d.png"), Path("out.mp4"), fps=30)
+    assert cmd[:2] == ["cmd", "/c"]
+    assert cmd[2].endswith("ffmpeg.cmd")
+    assert "h264_nvenc" in cmd
+    monkeypatch.setattr("shared.ffmpeg_encode.os.name", "posix")
+    called: dict[str, object] = {}
+
+    def _missing(argv: list[str], check: bool) -> None:
+        called["argv"] = argv
+        raise FileNotFoundError(argv[0])
+
+    monkeypatch.setattr("shared.ffmpeg_encode.subprocess.run", _missing)
+    frame = np.zeros((2, 2, 3), dtype=np.uint8)
+    with pytest.raises(RuntimeError, match="ffmpeg was not found"):
+        encode_mp4([frame], Path("out.mp4"))
+    posix_cmd = ffmpeg_command(Path("frame_%05d.png"), Path("out.mp4"), fps=30)
+    assert called["argv"][0] == "tools/ffmpeg.cmd"
+    assert called["argv"][called["argv"].index("-c:v") + 1] == "h264_nvenc"
+    assert posix_cmd[0] == "tools/ffmpeg.cmd"
+
+
+def test_replay_cameras_frame_lab1_and_lab2() -> None:
+    """Replay cameras use degree pitch/yaw and keep the requested framing."""
+    from labs.lab_01_2link.render_mp4 import LAB1_LOOK_AT, lab1_camera_pose
+    from labs.lab_02_ur5e_cube.render_mp4 import (
+        LAB2_N1_LOOK_AT,
+        _points_fit_frame,
+        env_origins,
+        lab2_camera_pose,
+    )
+
+    pos, pitch, yaw = lab1_camera_pose()
+    assert abs(float(np.linalg.norm(pos - LAB1_LOOK_AT)) - float(np.linalg.norm(np.array([0.55, -0.85, 0.70])))) < 1e-9
+    assert -89.0 <= pitch <= 89.0
+    assert -180.0 <= yaw <= 180.0
+    n1, pitch1, _yaw1 = lab2_camera_pose(1, (1.4, 1.4, 0.0))
+    n1_dist = float(np.linalg.norm(n1 - LAB2_N1_LOOK_AT))
+    assert 1.2 <= n1_dist <= 1.8
+    assert -89.0 <= pitch1 <= 89.0
+    spacing = (1.4, 1.4, 0.0)
+    pos16, pitch16, _yaw16 = lab2_camera_pose(16, spacing)
+    origins = env_origins(16, spacing)
+    points = []
+    for origin in origins:
+        for dx in (-0.95, 0.95):
+            for dy in (-0.95, 0.95):
+                for z in (0.0, 1.15):
+                    points.append(origin + np.array([dx, dy, z]))
+    target = 0.5 * (np.min(points, axis=0) + np.max(points, axis=0))
+    assert _points_fit_frame(np.asarray(points), pos16, target, 960, 540, 45.0)
+    assert -89.0 <= pitch16 <= 89.0
 
 
 def test_benchmark_pid_vram_parser_and_schema() -> None:

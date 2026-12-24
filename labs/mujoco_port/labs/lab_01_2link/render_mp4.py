@@ -1,6 +1,7 @@
 """Replay a Lab 1 recording to MP4 in a ViewerGL-only process.
 
 This module never imports ``mujoco.Renderer``. Tracking stays in ``run.py``.
+Newton 1.9 ``ViewerGL.set_camera(pos, pitch, yaw)`` takes pitch and yaw in degrees.
 """
 
 from __future__ import annotations
@@ -15,6 +16,12 @@ LAB_DIR = Path(__file__).resolve().parents[2]
 if str(LAB_DIR) not in sys.path:
     sys.path.insert(0, str(LAB_DIR))
 
+from shared.ffmpeg_encode import encode_mp4  # noqa: E402
+
+LAB1_LOOK_AT = np.array([0.15, 0.15, 0.0], dtype=np.float64)
+# Close-up offset from the look-at point. Distance is about 1.23 m.
+LAB1_CAMERA_OFFSET = np.array([0.55, -0.85, 0.70], dtype=np.float64)
+
 
 def _assert_wgl_safe() -> None:
     """Refuse to run if a GLFW MuJoCo renderer was imported in this process."""
@@ -22,37 +29,41 @@ def _assert_wgl_safe() -> None:
         raise RuntimeError("WGL safety: mujoco.Renderer must not share a process with ViewerGL")
 
 
-def encode_mp4(frames: list[np.ndarray], output: Path, fps: int = 30) -> None:
-    """Write H.264 MP4 frames with ffmpeg."""
-    import subprocess
-    import tempfile
+def camera_pose_from_lookat(pos: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """Return camera position, pitch deg, yaw deg for Newton ``set_camera``."""
+    pos_arr = np.asarray(pos, dtype=np.float64).reshape(3)
+    target_arr = np.asarray(target, dtype=np.float64).reshape(3)
+    front = target_arr - pos_arr
+    norm = float(np.linalg.norm(front))
+    if norm < 1e-9:
+        raise ValueError("camera position and look-at target must differ")
+    front = front / norm
+    pitch = float(np.degrees(np.arcsin(np.clip(front[2], -1.0, 1.0))))
+    yaw = float(np.degrees(np.arctan2(front[1], front[0])))
+    return pos_arr, pitch, yaw
 
-    output = Path(output)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="lab01_frames_") as tmp:
-        tmp_dir = Path(tmp)
-        try:
-            from PIL import Image
-        except ImportError as exc:
-            raise RuntimeError(f"Pillow is required to write frames: {exc}") from exc
-        for i, rgb in enumerate(frames):
-            Image.fromarray(np.asarray(rgb, dtype=np.uint8)).save(tmp_dir / f"frame_{i:05d}.png")
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-framerate",
-            str(int(fps)),
-            "-i",
-            str(tmp_dir / "frame_%05d.png"),
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-            str(output),
-        ]
-        subprocess.run(cmd, check=True)
+
+def lab1_camera_pose() -> tuple[np.ndarray, float, float]:
+    """Close-up camera over the Lab 1 square workspace."""
+    return camera_pose_from_lookat(LAB1_LOOK_AT + LAB1_CAMERA_OFFSET, LAB1_LOOK_AT)
+
+
+def square_wireframe_segments(corners: np.ndarray, z: float = 0.012) -> tuple[np.ndarray, np.ndarray]:
+    """Return the four square edges as line endpoints."""
+    xy = np.asarray(corners, dtype=np.float64).reshape(-1, 2)
+    verts = np.column_stack([xy, np.full(xy.shape[0], float(z))])
+    starts = verts
+    ends = np.roll(verts, -1, axis=0)
+    return starts, ends
+
+
+def _show_unclassed_collision_shapes(model: object) -> None:
+    """Make two-link collision capsules visible. Newton hides unclassified colliders."""
+    import newton
+
+    flags = np.asarray(model.shape_flags.numpy(), dtype=np.int32)
+    flags |= int(newton.ShapeFlags.VISIBLE)
+    model.shape_flags.assign(flags)
 
 
 def render_recording(record: Path, output: Path, width: int = 960, height: int = 540) -> Path:
@@ -60,13 +71,12 @@ def render_recording(record: Path, output: Path, width: int = 960, height: int =
     _assert_wgl_safe()
     data = np.load(record)
     qpos = np.asarray(data["qpos"], dtype=np.float64)
+    corners = np.asarray(data["corners"], dtype=np.float64) if "corners" in data.files else None
     try:
         from newton.viewer import ViewerGL
-        import newton
         import warp as wp
         from shared.runtime import NewtonSim
         from shared.scenes import build_two_link_scene
-        from shared.floating_base import articulation_slices, mujoco_to_newton_qpos
     except Exception as exc:
         raise RuntimeError(
             "Lab 1 MP4 render needs Newton ViewerGL in a separate process. "
@@ -75,17 +85,32 @@ def render_recording(record: Path, output: Path, width: int = 960, height: int =
 
     bundle = build_two_link_scene(torque_mode=True)
     sim = NewtonSim(bundle, device="newton-cpu")
+    _show_unclassed_collision_shapes(sim.newton_model)
     viewer = ViewerGL(width=width, height=height, headless=True)
     if hasattr(viewer, "set_model"):
         viewer.set_model(sim.newton_model)
+    cam_pos, pitch, yaw = lab1_camera_pose()
+    if hasattr(viewer, "set_camera"):
+        viewer.set_camera(pos=wp.vec3(*[float(v) for v in cam_pos]), pitch=pitch, yaw=yaw)
     frames: list[np.ndarray] = []
-    slices = articulation_slices(bundle.mj_model)
     stride = max(int(round(1.0 / (30.0 * float(sim.dt)))), 1)
+    starts = ends = None
+    if corners is not None:
+        starts, ends = square_wireframe_segments(corners)
     try:
         for i in range(0, qpos.shape[0], stride):
             sim.reset(qpos[i])
             viewer.begin_frame(i * sim.dt)
             viewer.log_state(sim.state_0)
+            if starts is not None and hasattr(viewer, "log_lines"):
+                colors = np.tile(np.array([[0.2, 0.85, 0.3]], dtype=np.float32), (starts.shape[0], 1))
+                viewer.log_lines(
+                    "square_wire",
+                    wp.array(starts.astype(np.float32), dtype=wp.vec3),
+                    wp.array(ends.astype(np.float32), dtype=wp.vec3),
+                    wp.array(colors, dtype=wp.vec3),
+                    width=0.008,
+                )
             viewer.end_frame()
             frame = viewer.get_frame(render_ui=False)
             rgb = np.asarray(frame.numpy() if hasattr(frame, "numpy") else frame)
@@ -102,7 +127,7 @@ def render_recording(record: Path, output: Path, width: int = 960, height: int =
             viewer.close()
     if not frames:
         raise RuntimeError("No frames captured from the Lab 1 recording")
-    encode_mp4(frames, output)
+    encode_mp4(frames, output, prefix="lab01_frames_")
     return Path(output)
 
 

@@ -48,3 +48,4 @@ docker/.env
 # Third-party robot assets and generated MuJoCo port caches
 third_party/
 labs/mujoco_port/.cache/
+out_pr11/
