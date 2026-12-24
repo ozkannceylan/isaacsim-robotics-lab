@@ -125,3 +125,17 @@
 - **Root cause:** SolverMuJoCo compiles at the Newton default `0.002 s`. `NewtonFileSim` copied that solver timestep instead of the bundle `0.001 s`. At `0.002 s`, the lagged `actuator_velocity` sample made the dual-arm step alternate between motion and a frozen state.
 - **Fix:** Take `dt` from `bundle.mj_model.opt.timestep` and write it onto the solver model, matching the Lab 1/2 runtime.
 - **Takeaway:** Never trust the compiled Newton solver timestep. Align it to the MJCF before the first reset.
+
+## L-019: Compact solver geom names can carry a Newton index suffix
+
+- **Symptom:** RTX 4050 `test_lab5_compact_ids_and_contact_sync` failed with `solver geom 'box_geom' was not found`. Lab 5 CUDA cycle itself passed.
+- **Root cause:** Newton 1.9 `SolverMuJoCo` appends `_<orig_geom_index>` to compact geom names, for example `box_geom_64`. The CUDA test matched only an unsuffixed leaf.
+- **Fix:** Match leaf token with optional `_\d+` suffix in `_solver_geom_id`, body lookup, and equality lookup. Lab 5 contact checks already accept `box_geom` as a substring.
+- **Takeaway:** Compact solver names are not the bundle names. Accept Newton prefixes and the trailing index suffix.
+
+## L-020: CUDA weld updates must reach Warp device arrays
+
+- **Symptom:** RTX 4050 Lab 6 M4/M5 lifted the box, then the box slipped and tumbled when the `+Y` carry started. Host `eq_active` was true while Warp `eq_active` stayed false.
+- **Root cause:** `set_weld_relpose` and `set_weld_active` wrote only host `eq_data` / `eq_active`. Warp simulation reads `mjw_model.eq_data` and `mjw_data.eq_active`. The next `get_data_into` copied the stale device flags back onto the host.
+- **Fix:** On non-CPU backends, assign the updated solver weld row and flag into the existing Warp arrays in place. Keep the captured CUDA graph unless the device pointer changes. Index with the solver weld id, not the bundle id.
+- **Takeaway:** A host equality write is not a CUDA weld update until the Warp arrays used by the solver change.

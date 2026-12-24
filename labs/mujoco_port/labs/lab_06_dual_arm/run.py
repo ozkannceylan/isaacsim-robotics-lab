@@ -310,7 +310,12 @@ def run_lab6(
     out_json: Path | None = None,
     render_mp4: Path | None = None,
 ) -> dict[str, object]:
-    """Run one Lab 6 stage or the full M0-M5 sequence."""
+    """Run one Lab 6 stage or the full M0-M5 sequence.
+
+    ``m5`` reuses the M4 cooperative-carry pipeline. The source capstone is the
+    same lift, ``+Y`` carry, and place sequence, so ``--stage all`` reports the
+    same carry metrics for both stages.
+    """
     if not menagerie_available():
         raise FileNotFoundError("Menagerie UR5e is missing; run tools/setup_menagerie.py")
     if device == "cuda":
@@ -345,6 +350,8 @@ def run_lab6(
             runtime = result.pop("runtime")
             stage_payloads["m3"] = result
         elif item in {"m4", "m5"}:
+            # M5 is the source capstone of the same cooperative carry as M4.
+            # Both stages intentionally execute run_m4 and report those metrics.
             result = run_m4(device, graphed, record is not None)
             sim = result.pop("sim")
             runtime = result.pop("runtime")

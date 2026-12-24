@@ -41,8 +41,16 @@ Lab 6 M2: FK hatası `0.000 mm`, IK gidiş-dönüş `0.078 mm`.
 Lab 6 M3: EE hatası `0.098 / 0.061 mm`, varış farkı `3 / 1 ms`, z-dot `1.000 / 1.000`.
 Lab 6 M4: kaldırma `14.1 cm`, `+Y` taşıma `21.7 cm`, bırakma `dz 0.028 cm`, dönme `0.97 deg`.
 
+`run.py --stage all` M0-M5 çalıştırır. M5, M4 ile aynı işbirlikçi taşımanın kaynak kapanışıdır; her iki aşama da `run_m4` çağırır ve aynı taşıma metriklerini, aynı `duration_s` değerini raporlar.
+
 ## RTX 4050 üzerinde CUDA doğrulaması
 
-Bu VM'de Warp CUDA yoktur, bu yüzden `@pytest.mark.cuda` testleri atlanır. Windows dizüstünde Lab 5 kavrama-kaldırma süresinin çoğu temas adımlarında geçer. Tam Lab 5 çevrimi yaklaşık `38k` adımdır; Faz 3 CUDA maliyeti ek `get_data_into` kopyası olmadan kabaca `1-2 ms/adım` ise bu, planlama dışında yaklaşık `40-80 s` eder. Lab 6 M4 yaklaşık `18k` adımdır ve benzer bir CUDA bütçesinde bitmelidir. `--device cuda --graphed 1` yeniden çalıştırılıp `get_data_into_calls` değerinin temas adımı başına en fazla bir kaldığı doğrulanmalıdır.
+Canlı RTX 4050 koşuları Lab 5 CUDA kapılarını geçti. `lab05_cycle_cuda_g1.json` yanal hata `0.5918 mm`, `lift_box_z=0.4816 m`, `contact_during_close=true`, `transport_ok=true`, `overflow_count=0`, `ncon_max=20`, `get_data_into_calls=9238`, `n_steps=38034`, `wall_s=984.53`, `ms_per_step=25.89` ile geçti. `lab05_grasp_cuda_g1.json` `get_data_into_calls=2000`, `n_steps=15528`, `wall_s=301.66`, `ms_per_step=19.43` ile geçti. `lab05_pick_place.mp4` turuncu kutuyu yeşil pedin üzerine bıraktı.
 
-CUDA üzerinde kaynak etkinleştirme host `eq_data` / `eq_active` yazar. Warp çalışma anındaki kaynak değişikliğini almazsa M4 taşıması için çözücü tarafında eşitlik yenilemesi gerekir. CPU MuJoCo taşıma kapılarını zaten geçti.
+Newton 1.9 `SolverMuJoCo` sıkıştırılmış çözücü geom adlarının sonuna `_<orig_geom_index>` ekler; örnek: `ur5e/worldbody/grasp_box/box_geom_64`. Geom, gövde ve eşitlik aramaları yaprak belirteci ve isteğe bağlı `_\d+` sonekini kabul eder. Newton CPU gövde adları aynı yolu alt çizgiyle düzleştirir; örnek: `MuJoCo Model_worldbody_box`. Lab 5 temas kontrolleri zaten `box_geom` alt dizisini kullandığı için bu sonekli adlar eşleşmeye devam eder.
+
+Lab 6 CUDA M0-M3 geçti. İlk RTX 4050 koşusunda M4 ve M5, `set_weld_relpose` ile `set_weld_active` yalnızca host `mj_model.eq_data` ve `mj_data.eq_active` yazdığı için kaldı. Warp `eq_active` değerini yanlış ve `eq_data` değerini eski tuttu. Sonraki `get_data_into` eski cihaz `eq_active` değerini host üzerine geri kopyaladı. Kutu kalktı, sonra `+Y` taşıma başlayınca kaydı.
+
+CUDA üzerinde aynı işlevler artık çözücü kaynak satırını `solver.mjw_model.eq_data` içine ve çözücü kaynak bayrağını `solver.mjw_data.eq_active` içine kopyalar. Kopya çözücü kaynak kimliğini kullanır; sıkıştırılmış çözücü `neq=3` iken paket `neq=2` olabilir. Yazma, mevcut Warp dizilerine yerinde `assign` yapar; yakalanmış CUDA grafları aynı cihaz işaretçilerini korur. MuJoCo Warp kısıt çekirdekleri bu dizileri her fırlatmada okur, bu yüzden cihaz işaretçisi değişmedikçe kaynak değişimi grafı yeniden yakalamaz. Etkinleştirme ve bırakma birlikte senkronlanır. Warp eşitlik güncellemeleri, mevcut adım başı host anlık görüntüsünün ötesinde ek `get_data_into` çağrısı eklemez.
+
+Bu VM'deki Newton CPU de `mjw_model.eq_data` için `(1, 3)` şekil ve `vec12` dtype, `mjw_data.eq_active` için `(1, 3)` şekil ve `bool` dtype gösterir. Aynı yerinde senkron bu dizileri burada günceller. Bu VM'de Warp CUDA yoktur, bu yüzden `@pytest.mark.cuda` testleri atlanır. Bu takip düzeltmesinden sonra RTX 4050 üzerinde Lab 6 `--device cuda --graphed 1` yeniden çalıştırılıp M4/M5 taşıma kapıları doğrulanmalıdır.

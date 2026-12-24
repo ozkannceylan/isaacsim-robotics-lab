@@ -41,8 +41,16 @@ Lab 6 M2: FK error `0.000 mm`, IK round-trip `0.078 mm`.
 Lab 6 M3: EE error `0.098 / 0.061 mm`, arrival difference `3 / 1 ms`, z-dot `1.000 / 1.000`.
 Lab 6 M4: lift `14.1 cm`, carry `21.7 cm` in `+Y`, place `dz 0.028 cm`, rotation `0.97 deg`.
 
+`run.py --stage all` runs M0 through M5. M5 is the source capstone of the same cooperative carry as M4, so both stages call `run_m4` and report the same carry metrics, including the same `duration_s`.
+
 ## CUDA verification on RTX 4050
 
-This VM has no Warp CUDA, so the `@pytest.mark.cuda` tests skip. On the Windows laptop, expect Lab 5 grasp-lift to spend most of its time in contact steps. A full Lab 5 cycle is about `38k` steps; at the Phase 3 CUDA cost of roughly `1-2 ms/step` without extra `get_data_into` copies, that is about `40-80 s` plus planning. Lab 6 M4 is about `18k` steps and should finish in a similar CUDA budget. Re-run `--device cuda --graphed 1` and confirm `get_data_into_calls` stays at most one per contact step.
+Live RTX 4050 runs confirmed Lab 5 CUDA. `lab05_cycle_cuda_g1.json` passed with lateral error `0.5918 mm`, `lift_box_z=0.4816 m`, `contact_during_close=true`, `transport_ok=true`, `overflow_count=0`, `ncon_max=20`, `get_data_into_calls=9238`, `n_steps=38034`, `wall_s=984.53`, `ms_per_step=25.89`. `lab05_grasp_cuda_g1.json` passed with `get_data_into_calls=2000`, `n_steps=15528`, `wall_s=301.66`, `ms_per_step=19.43`. `lab05_pick_place.mp4` placed the orange box on the green pad.
 
-Weld activation on CUDA writes host `eq_data` / `eq_active`. If Warp does not pick up a runtime weld change, M4 carry on CUDA needs a solver-side equality refresh. CPU MuJoCo already passed the carry gates.
+Newton 1.9 `SolverMuJoCo` appends `_<orig_geom_index>` to compact solver geom names, for example `ur5e/worldbody/grasp_box/box_geom_64`. Geom, body, and equality lookups match the leaf token with an optional `_\d+` suffix. Newton CPU body labels flatten the same path with underscores, for example `MuJoCo Model_worldbody_box`. Lab 5 contact checks already use the substring `box_geom`, so those suffixed names still match.
+
+Lab 6 CUDA M0-M3 passed. M4 and M5 failed on the first RTX 4050 run because `set_weld_relpose` and `set_weld_active` wrote only host `mj_model.eq_data` and `mj_data.eq_active`. Warp kept `eq_active` false and stale `eq_data`. The next `get_data_into` also copied the stale device `eq_active` back onto the host. The box lifted, then slipped when the `+Y` carry started.
+
+On CUDA the same functions now copy the solver weld row into `solver.mjw_model.eq_data` and the solver weld flag into `solver.mjw_data.eq_active`. The copy uses the solver weld id, because the compact solver can have `neq=3` while the bundle has `neq=2`. The write is an in-place `assign` into the existing Warp arrays, so captured CUDA graphs keep the same device pointers. MuJoCo Warp constraint kernels read those arrays on every launch, so a weld toggle does not recapture the graph unless the device pointer changes. Activate and release both sync. Warp equality updates do not add extra `get_data_into` calls beyond the existing per-step host snapshot.
+
+Newton CPU on this VM also exposes `mjw_model.eq_data` with shape `(1, 3)` and dtype `vec12`, plus `mjw_data.eq_active` with shape `(1, 3)` and dtype `bool`. The same in-place sync updates those arrays here. This VM has no Warp CUDA, so the `@pytest.mark.cuda` tests skip. Re-run Lab 6 `--device cuda --graphed 1` on the RTX 4050 after this follow-up and confirm M4/M5 carry gates.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import sys
 from pathlib import Path
 
@@ -232,7 +233,18 @@ class TestNewtonCpuCoordMap:
         assert _resolve_eq_id(solver, "right_grasp") >= 0
         set_weld_relpose(sim, "left_grasp", "left_wrist_3_link", "box")
         set_weld_active(sim, "left_grasp", True)
+        weld_id = _resolve_eq_id(solver, "left_grasp")
+        warp_active = np.asarray(sim.solver.mjw_data.eq_active.numpy())
+        warp_data = np.asarray(sim.solver.mjw_model.eq_data.numpy())
+        assert bool(warp_active[0, weld_id]) is True
+        np.testing.assert_allclose(
+            np.asarray(warp_data[0, weld_id], dtype=np.float64).reshape(-1)[:11],
+            np.asarray(solver.eq_data[weld_id], dtype=np.float64).reshape(-1)[:11],
+            atol=1e-5,
+        )
         set_weld_active(sim, "left_grasp", False)
+        warp_active = np.asarray(sim.solver.mjw_data.eq_active.numpy())
+        assert bool(warp_active[0, weld_id]) is False
 
 
 class TestSharedVisibilityAndWindows:
@@ -244,7 +256,26 @@ class TestSharedVisibilityAndWindows:
         assert is_static_scene_shape("target_geom")
         assert is_static_scene_shape("box/box_geom")
         assert is_static_scene_shape("table/table_top")
+        assert is_static_scene_shape("ur5e/worldbody/grasp_box/box_geom_64")
+        assert is_static_scene_shape("MuJoCo Model/worldbody/box/box_geom_36")
         assert not is_static_scene_shape("2f85_left_pad1")
+
+    def test_solver_geom_names_accept_newton_index_suffix(self) -> None:
+        assert solver_geom_name_matches("box_geom", "box_geom")
+        assert solver_geom_name_matches("ur5e/worldbody/grasp_box/box_geom_64", "box_geom")
+        assert solver_geom_name_matches("MuJoCo Model/worldbody/box/box_geom_36", "box_geom")
+        assert solver_geom_name_matches("MuJoCo Model/worldbody/table/table_top_35", "table_top")
+        assert not solver_geom_name_matches("ur5e/worldbody/grasp_box/box_geom_extra", "box_geom")
+        assert not solver_geom_name_matches("ur5e/worldbody/grasp_box/other_box_geom_64", "box_geom")
+        assert not solver_geom_name_matches("prefix_box_geom", "box_geom")
+        from shared.dual_arm import solver_label_matches
+
+        assert solver_label_matches(
+            "MuJoCo Model_worldbody_left_base_left_shoulder_link_left_upper_arm_link_left_forearm_link_left_wrist_1_link_left_wrist_2_link_left_wrist_3_link",
+            "left_wrist_3_link",
+        )
+        assert solver_label_matches("MuJoCo Model_worldbody_box", "box")
+        assert not solver_label_matches("MuJoCo Model_worldbody_sandbox", "box")
 
     def test_lab_sources_avoid_posix_only_and_pinocchio(self) -> None:
         files = [
@@ -295,13 +326,23 @@ class TestCpuGates:
         assert float(m4["stages"]["m4"]["carry_dy_m"]) >= 0.18
 
 
+def solver_geom_name_matches(name: str, token: str) -> bool:
+    """Return True if a solver geom leaf is ``token`` or Newton ``token_<index>``."""
+    if not name or not token:
+        return False
+    return re.search(rf"(^|/){re.escape(token)}(_\d+)?$", str(name)) is not None
+
+
 def _solver_geom_id(solver, token: str) -> int:
-    """Return the compact solver geom id whose leaf name contains ``token``."""
+    """Return the compact solver geom id whose leaf name matches ``token``."""
+    matches = []
     for geom_id in range(int(solver.ngeom)):
         name = mujoco.mj_id2name(solver, mujoco.mjtObj.mjOBJ_GEOM, geom_id) or ""
-        if name == token or name.endswith(token) or name.endswith("/" + token):
-            return geom_id
-    raise AssertionError(f"solver geom {token!r} was not found")
+        if solver_geom_name_matches(name, token):
+            matches.append(geom_id)
+    if len(matches) == 1:
+        return matches[0]
+    raise AssertionError(f"solver geom {token!r} matched {matches}")
 
 
 def _assert_sync_budget(sim, n_steps: int) -> None:
@@ -407,3 +448,57 @@ class TestCudaGates:
         graphed = run_lab6(device="cuda", stage="m3", graphed=1)
         assert bool(graphed["passed"]) == bool(m3["passed"])
         assert int(graphed["get_data_into_calls"]) <= int(graphed["n_steps"])
+
+    def test_lab6_weld_sync_and_m4_carry_cuda(self, lab6_bundle) -> None:
+        from labs.lab_02_ur5e_cube.run import _capture_step_graph, _launch_graphed_step
+        from shared.dual_arm import _resolve_eq_id, set_weld_active, set_weld_relpose
+
+        sim = make_lab34_sim(lab6_bundle, "cuda")
+        solver = sim_solver_mj_model(sim)
+        sim.reset(lab6_home_qpos(lab6_bundle))
+        eq_data = sim.solver.mjw_model.eq_data
+        eq_active = sim.solver.mjw_data.eq_active
+        assert tuple(eq_data.shape)[1] == int(solver.neq)
+        assert tuple(eq_active.shape) == (1, int(solver.neq)) or int(eq_active.shape[1]) == int(solver.neq)
+        graph = _capture_step_graph(sim)
+        before = int(sim.get_data_into_calls)
+        set_weld_relpose(sim, "left_grasp", "left_wrist_3_link", "box")
+        set_weld_relpose(sim, "right_grasp", "right_wrist_3_link", "box")
+        set_weld_active(sim, "left_grasp", True)
+        set_weld_active(sim, "right_grasp", True)
+        assert int(sim.get_data_into_calls) - before <= 2
+        weld_id = _resolve_eq_id(solver, "left_grasp")
+        host_model, host_data, _geoms = sim.sync_host(0)
+        warp_active = np.asarray(sim.solver.mjw_data.eq_active.numpy())
+        warp_data = np.asarray(sim.solver.mjw_model.eq_data.numpy())
+        assert bool(warp_active[0, weld_id]) is True
+        np.testing.assert_allclose(
+            np.asarray(warp_data[0, weld_id], dtype=np.float64).reshape(-1)[:11],
+            np.asarray(host_model.eq_data[weld_id], dtype=np.float64).reshape(-1)[:11],
+            atol=1e-5,
+        )
+        _launch_graphed_step(sim, np.zeros(solver.nu), graph)
+        sim.note_solver_step()
+        warp_active = np.asarray(sim.solver.mjw_data.eq_active.numpy())
+        assert bool(warp_active[0, weld_id]) is True
+        set_weld_active(sim, "left_grasp", False)
+        set_weld_active(sim, "right_grasp", False)
+        warp_active = np.asarray(sim.solver.mjw_data.eq_active.numpy())
+        assert bool(warp_active[0, weld_id]) is False
+        right_id = _resolve_eq_id(solver, "right_grasp")
+        assert bool(warp_active[0, right_id]) is False
+        _launch_graphed_step(sim, np.zeros(solver.nu), graph)
+        sim.note_solver_step()
+        warp_active = np.asarray(sim.solver.mjw_data.eq_active.numpy())
+        assert bool(warp_active[0, weld_id]) is False
+        assert bool(warp_active[0, right_id]) is False
+        del host_data
+
+        ung = run_lab6(device="cuda", stage="m4", graphed=0)
+        assert ung["passed"] is True
+        assert float(ung["stages"]["m4"]["carry_dy_m"]) >= 0.18
+        assert float(ung["stages"]["m4"]["rot_err_deg"]) < 10.0
+        graphed_m4 = run_lab6(device="cuda", stage="m4", graphed=1)
+        assert graphed_m4["passed"] is True
+        assert float(graphed_m4["stages"]["m4"]["carry_dy_m"]) >= 0.18
+        assert float(graphed_m4["stages"]["m4"]["rot_err_deg"]) < 10.0

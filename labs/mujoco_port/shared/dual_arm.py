@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import enum
 import math
+import re
 from typing import Any
 
 import mujoco
@@ -471,6 +472,7 @@ def set_weld_relpose(sim: Any, weld_name: str, body1_name: str, body2_name: str)
         bundle_id = int(mujoco.mj_name2id(bundle_model, mujoco.mjtObj.mjOBJ_EQUALITY, weld_name))
         if bundle_id >= 0:
             bundle_model.eq_data[bundle_id][:] = eq_data
+    _sync_weld_eq_data_to_warp(sim, weld_id, np.asarray(eq_data, dtype=np.float64))
 
 
 def set_weld_active(sim: Any, weld_name: str, active: bool) -> None:
@@ -480,6 +482,94 @@ def set_weld_active(sim: Any, weld_name: str, active: bool) -> None:
         mj_model, mj_data, _geoms = sim_mj_model_data(sim)
     weld_id = _resolve_eq_id(mj_model, weld_name)
     mj_data.eq_active[weld_id] = 1 if active else 0
+    _sync_weld_eq_active_to_warp(sim, weld_id, bool(active))
+
+
+def _warp_equality_arrays(sim: Any) -> tuple[Any, Any] | None:
+    """Return live Warp ``eq_data`` and ``eq_active`` arrays when the backend has them."""
+    if isinstance(sim, CpuMuJoCoSim):
+        return None
+    solver = getattr(sim, "solver", None)
+    mjw_model = getattr(solver, "mjw_model", None)
+    mjw_data = getattr(solver, "mjw_data", None)
+    if mjw_model is None or mjw_data is None:
+        return None
+    eq_data = getattr(mjw_model, "eq_data", None)
+    eq_active = getattr(mjw_data, "eq_active", None)
+    if eq_data is None or eq_active is None:
+        return None
+    return eq_data, eq_active
+
+
+def _assign_warp_array(sim: Any, array: Any, host: np.ndarray) -> None:
+    """Write ``host`` into an existing Warp array without replacing the buffer.
+
+    CUDA graphs keep the device pointer captured at graph build time. ``assign``
+    updates that same allocation in place. MuJoCo Warp constraint kernels take
+    ``eq_data`` and ``eq_active`` as array arguments and read them on every
+    launch, so an in-place weld toggle does not need a graph recapture. If the
+    device pointer changes, the runtime marks the captured graph stale.
+    """
+    before_ptr = getattr(array, "ptr", None)
+    before_id = id(array)
+    current = np.asarray(array.numpy())
+    typed = np.ascontiguousarray(host, dtype=current.dtype)
+    array.assign(typed)
+    after_ptr = getattr(array, "ptr", None)
+    if id(array) != before_id or (before_ptr is not None and after_ptr != before_ptr):
+        setattr(sim, "_cuda_graph_stale", True)
+
+
+def _write_eq_data_row(host: np.ndarray, weld_id: int, row: np.ndarray) -> np.ndarray:
+    """Copy one weld row into a Warp ``eq_data`` host snapshot."""
+    out = np.array(host, copy=True)
+    values = np.asarray(row, dtype=np.float64).reshape(-1)
+    if out.ndim == 3:
+        if weld_id < 0 or weld_id >= int(out.shape[1]):
+            raise RuntimeError(f"Warp eq_data weld id {weld_id} is outside shape {out.shape}")
+        width = int(out.shape[2])
+        out[0, weld_id, : min(width, values.size)] = values[: min(width, values.size)]
+        return out
+    if out.ndim == 2:
+        if weld_id < 0 or weld_id >= int(out.shape[1]):
+            raise RuntimeError(f"Warp eq_data weld id {weld_id} is outside shape {out.shape}")
+        cell = out[0, weld_id]
+        if np.asarray(cell).ndim == 0:
+            raise RuntimeError(
+                f"Warp eq_data shape {out.shape} dtype {out.dtype} is not a vector row"
+            )
+        width = int(np.asarray(cell).size)
+        out[0, weld_id] = values[:width]
+        return out
+    raise RuntimeError(f"Unexpected Warp eq_data shape {out.shape} dtype {out.dtype}")
+
+
+def _sync_weld_eq_data_to_warp(sim: Any, weld_id: int, eq_row: np.ndarray) -> None:
+    """Copy one solver weld row into ``mjw_model.eq_data`` in place."""
+    arrays = _warp_equality_arrays(sim)
+    if arrays is None:
+        return
+    eq_data, _eq_active = arrays
+    host = _write_eq_data_row(np.asarray(eq_data.numpy()), weld_id, eq_row)
+    _assign_warp_array(sim, eq_data, host)
+
+
+def _sync_weld_eq_active_to_warp(sim: Any, weld_id: int, active: bool) -> None:
+    """Copy one solver weld flag into ``mjw_data.eq_active`` in place."""
+    arrays = _warp_equality_arrays(sim)
+    if arrays is None:
+        return
+    _eq_data, eq_active = arrays
+    host = np.array(eq_active.numpy(), copy=True)
+    if host.ndim != 2:
+        raise RuntimeError(f"Unexpected Warp eq_active shape {host.shape} dtype {host.dtype}")
+    if weld_id < 0 or weld_id >= int(host.shape[1]):
+        raise RuntimeError(f"Warp eq_active weld id {weld_id} is outside shape {host.shape}")
+    if host.dtype == np.bool_ or host.dtype == bool:
+        host[0, weld_id] = bool(active)
+    else:
+        host[0, weld_id] = 1 if active else 0
+    _assign_warp_array(sim, eq_active, host)
 
 
 _WELD_BODIES = {
@@ -495,8 +585,7 @@ def _resolve_eq_id(mj_model: Any, name: str) -> int:
     matches = []
     for index in range(int(mj_model.neq)):
         label = mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_EQUALITY, index) or ""
-        leaf = label.split("/")[-1]
-        if leaf == name or leaf.startswith(f"{name}_") or label.endswith("/" + name):
+        if solver_label_matches(label, name):
             matches.append(index)
     if len(matches) == 1:
         return matches[0]
@@ -516,6 +605,23 @@ def _resolve_eq_id(mj_model: Any, name: str) -> int:
     raise RuntimeError(f"Equality {name!r} was not found on the solver model")
 
 
+def solver_label_matches(label: str, token: str) -> bool:
+    """Return True if a Newton label ends with ``token`` or ``token_<index>``.
+
+    Compact solver geoms keep slash paths such as ``.../box_geom_36``. Newton
+    CPU body labels flatten the same path with underscores, for example
+    ``MuJoCo Model_worldbody_box``. Both forms must resolve. Callers that need
+    a unique body still reject multiple matches.
+    """
+    if not label or not token:
+        return False
+    text = str(label)
+    if re.search(rf"(^|/){re.escape(token)}(_\d+)?$", text) is not None:
+        return True
+    leaf = text.split("/")[-1]
+    return re.search(rf"(^|_){re.escape(token)}(_\d+)?$", leaf) is not None
+
+
 def _resolve_body_id(mj_model: Any, name: str) -> int:
     exact = int(mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, name))
     if exact >= 0:
@@ -523,8 +629,7 @@ def _resolve_body_id(mj_model: Any, name: str) -> int:
     matches = []
     for index in range(int(mj_model.nbody)):
         label = mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_BODY, index) or ""
-        leaf = label.split("/")[-1]
-        if leaf == name or name in label:
+        if solver_label_matches(label, name):
             matches.append(index)
     if len(matches) == 1:
         return matches[0]
@@ -564,8 +669,11 @@ class DualArmRuntime:
         if self._graph is None:
             self.sim.step(ctrl)
         else:
-            from labs.lab_02_ur5e_cube.run import _launch_graphed_step
+            from labs.lab_02_ur5e_cube.run import _capture_step_graph, _launch_graphed_step
 
+            if bool(getattr(self.sim, "_cuda_graph_stale", False)):
+                self._graph = _capture_step_graph(self.sim)
+                self.sim._cuda_graph_stale = False
             _launch_graphed_step(self.sim, ctrl, self._graph)
             note_step = getattr(self.sim, "note_solver_step", None)
             if callable(note_step):

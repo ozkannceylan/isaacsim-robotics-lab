@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import numpy as np
@@ -65,15 +66,16 @@ def is_static_scene_shape(label: str | None) -> bool:
         return False
     text = str(label)
     leaf = _shape_leaf(text)
-    if leaf.endswith("_visual"):
+    token = re.sub(r"_\d+$", "", leaf)
+    if leaf.endswith("_visual") or token.endswith("_visual"):
         return False
-    if "/table/" in text or leaf.startswith("table_"):
+    if "/table/" in text or leaf.startswith("table_") or token.startswith("table_"):
         return True
-    if "/floor" in text or leaf == "floor" or leaf.startswith("floor"):
+    if "/floor" in text or leaf == "floor" or leaf.startswith("floor") or token == "floor":
         return True
-    if "/box_" in text or leaf.startswith("box_"):
+    if "/box_" in text or leaf.startswith("box_") or token.startswith("box_"):
         return True
-    if leaf in {"box", "box_geom", "grasp_box", "target_pad", "target_geom", "target_zone"}:
+    if token in {"box", "box_geom", "grasp_box", "target_pad", "target_geom", "target_zone"}:
         return True
     if "/box/" in text or "/grasp_box/" in text or "/target_pad/" in text:
         return True
