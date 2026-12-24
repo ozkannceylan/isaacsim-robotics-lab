@@ -10,6 +10,11 @@ from pathlib import Path
 import numpy as np
 
 
+def is_windows() -> bool:
+    """Return True when ffmpeg shims must be launched through ``cmd /c``."""
+    return os.name == "nt"
+
+
 def resolve_ffmpeg_bin(ffmpeg_bin: str | None = None) -> str:
     """Return the ffmpeg executable from the argument, ``FFMPEG_BIN``, or ``ffmpeg``."""
     if ffmpeg_bin:
@@ -49,7 +54,7 @@ def ffmpeg_command(
         str(output),
     ]
     lowered = binary.lower()
-    if os.name == "nt" and (lowered.endswith(".cmd") or lowered.endswith(".bat")):
+    if is_windows() and (lowered.endswith(".cmd") or lowered.endswith(".bat")):
         return ["cmd", "/c", *cmd]
     return cmd
 

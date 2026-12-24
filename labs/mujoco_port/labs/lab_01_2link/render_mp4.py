@@ -57,6 +57,22 @@ def square_wireframe_segments(corners: np.ndarray, z: float = 0.012) -> tuple[np
     return starts, ends
 
 
+def line_arrays(
+    starts: np.ndarray,
+    ends: np.ndarray,
+    colors: np.ndarray,
+    device: str,
+) -> tuple[object, object, object]:
+    """Build ViewerGL line arrays on ``device``. ``wp.array`` otherwise defaults to CUDA."""
+    import warp as wp
+
+    return (
+        wp.array(np.asarray(starts, dtype=np.float32), dtype=wp.vec3, device=device),
+        wp.array(np.asarray(ends, dtype=np.float32), dtype=wp.vec3, device=device),
+        wp.array(np.asarray(colors, dtype=np.float32), dtype=wp.vec3, device=device),
+    )
+
+
 def _show_unclassed_collision_shapes(model: object) -> None:
     """Make two-link collision capsules visible. Newton hides unclassified colliders."""
     import newton
@@ -104,11 +120,15 @@ def render_recording(record: Path, output: Path, width: int = 960, height: int =
             viewer.log_state(sim.state_0)
             if starts is not None and hasattr(viewer, "log_lines"):
                 colors = np.tile(np.array([[0.2, 0.85, 0.3]], dtype=np.float32), (starts.shape[0], 1))
+                # ViewerGL.set_model switches viewer.device to model.device.
+                # log_lines launches fill_line_vertex_data on that viewer device.
+                device = str(getattr(viewer, "device", sim.newton_model.device))
+                line_starts, line_ends, line_colors = line_arrays(starts, ends, colors, device)
                 viewer.log_lines(
                     "square_wire",
-                    wp.array(starts.astype(np.float32), dtype=wp.vec3),
-                    wp.array(ends.astype(np.float32), dtype=wp.vec3),
-                    wp.array(colors, dtype=wp.vec3),
+                    line_starts,
+                    line_ends,
+                    line_colors,
                     width=0.008,
                 )
             viewer.end_frame()

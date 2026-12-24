@@ -124,16 +124,45 @@ def _points_fit_frame(
     return bool(np.all(np.abs(x_cam) <= tan_h * depth) and np.all(np.abs(y_cam) <= tan_v * depth))
 
 
+def world_base_origins(model: object, state: object) -> np.ndarray:
+    """Return each world's base-body XYZ from ``state.body_q``."""
+    body_q = np.asarray(state.body_q.numpy(), dtype=np.float64)
+    starts = np.asarray(model.body_world_start.numpy(), dtype=np.int32)
+    origins = [body_q[int(starts[world]), :3] for world in range(int(model.world_count))]
+    return np.asarray(origins, dtype=np.float64)
+
+
+def rendered_world_origins(model: object, state: object, viewer: object) -> np.ndarray:
+    """Return base origins where ViewerGL draws them.
+
+    ``ModelBuilder.replicate`` already places worlds on the physics grid.
+    ViewerGL ``set_model`` then adds ``world_offsets`` for display.
+    ``log_lines`` does not apply those offsets, so cube wires must use the
+    rendered positions.
+    """
+    origins = world_base_origins(model, state)
+    offsets = getattr(viewer, "world_offsets", None)
+    if offsets is None:
+        return origins
+    visual = np.asarray(offsets.numpy() if hasattr(offsets, "numpy") else offsets, dtype=np.float64)
+    if visual.ndim != 2 or visual.shape[0] < origins.shape[0]:
+        return origins
+    return origins + visual[: origins.shape[0], :3]
+
+
 def lab2_camera_pose(
     num_envs: int,
     spacing: tuple[float, float, float],
     width: int = 960,
     height: int = 540,
+    origins: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float, float]:
-    """Frame one UR5e tightly, or fit the full replicate grid with margin."""
+    """Frame one UR5e tightly, or fit the rendered multi-world grid with margin."""
     if int(num_envs) <= 1:
         return camera_pose_from_lookat(LAB2_N1_LOOK_AT + LAB2_N1_CAMERA_OFFSET, LAB2_N1_LOOK_AT)
-    origins = env_origins(int(num_envs), spacing)
+    if origins is None:
+        origins = env_origins(int(num_envs), spacing)
+    origins = np.asarray(origins, dtype=np.float64).reshape(-1, 3)
     robot_margin = 0.95
     points = []
     for origin in origins:
@@ -204,13 +233,20 @@ def render_recording(record: Path, output: Path, width: int = 960, height: int =
         ) from exc
     if hasattr(viewer, "set_model"):
         viewer.set_model(model)
-    cam_pos, pitch, yaw = lab2_camera_pose(num_envs, spacing, width=width, height=height)  # type: ignore[arg-type]
+    if hasattr(sim, "num_envs"):
+        sim.reset(qpos[0])
+        state0 = sim.state_0
+    else:
+        sim.reset(qpos[0][0] if qpos[0].ndim == 2 else qpos[0])
+        state0 = sim.state_0
+    origins = rendered_world_origins(model, state0, viewer)
+    cam_pos, pitch, yaw = lab2_camera_pose(
+        num_envs, spacing, width=width, height=height, origins=origins  # type: ignore[arg-type]
+    )
     if hasattr(viewer, "set_camera"):
-        import warp as wp
-
         viewer.set_camera(pos=wp.vec3(*[float(v) for v in cam_pos]), pitch=pitch, yaw=yaw)
-    origins = env_origins(num_envs, spacing)  # type: ignore[arg-type]
     starts, ends = cube_wireframe_segments(center, side)
+    line_device = str(getattr(viewer, "device", model.device))
     frames: list[np.ndarray] = []
     dt = float(np.asarray(data["dt"]).reshape(-1)[0])
     stride = max(int(round(1.0 / (30.0 * dt))), 1)
@@ -235,9 +271,9 @@ def render_recording(record: Path, output: Path, width: int = 960, height: int =
             colors = np.tile(np.array([[0.2, 0.85, 0.3]], dtype=np.float32), (ls.shape[0], 1))
             viewer.log_lines(
                 "cube_wire",
-                wp.array(ls, dtype=wp.vec3),
-                wp.array(le, dtype=wp.vec3),
-                wp.array(colors, dtype=wp.vec3),
+                wp.array(ls, dtype=wp.vec3, device=line_device),
+                wp.array(le, dtype=wp.vec3, device=line_device),
+                wp.array(colors, dtype=wp.vec3, device=line_device),
                 width=0.006,
             )
             viewer.end_frame()

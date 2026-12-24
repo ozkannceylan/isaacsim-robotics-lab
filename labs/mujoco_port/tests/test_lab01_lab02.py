@@ -408,12 +408,12 @@ def test_ffmpeg_command_honors_env_and_windows_shim(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setenv("FFMPEG_BIN", "tools/ffmpeg.cmd")
     monkeypatch.setenv("FFMPEG_CODEC", "h264_nvenc")
-    monkeypatch.setattr("shared.ffmpeg_encode.os.name", "nt")
+    monkeypatch.setattr("shared.ffmpeg_encode.is_windows", lambda: True)
     cmd = ffmpeg_command(Path("frame_%05d.png"), Path("out.mp4"), fps=30)
     assert cmd[:2] == ["cmd", "/c"]
     assert cmd[2].endswith("ffmpeg.cmd")
     assert "h264_nvenc" in cmd
-    monkeypatch.setattr("shared.ffmpeg_encode.os.name", "posix")
+    monkeypatch.setattr("shared.ffmpeg_encode.is_windows", lambda: False)
     called: dict[str, object] = {}
 
     def _missing(argv: list[str], check: bool) -> None:
@@ -449,8 +449,8 @@ def test_replay_cameras_frame_lab1_and_lab2() -> None:
     assert 1.2 <= n1_dist <= 1.8
     assert -89.0 <= pitch1 <= 89.0
     spacing = (1.4, 1.4, 0.0)
-    pos16, pitch16, _yaw16 = lab2_camera_pose(16, spacing)
     origins = env_origins(16, spacing)
+    pos16, pitch16, _yaw16 = lab2_camera_pose(16, spacing, origins=origins)
     points = []
     for origin in origins:
         for dx in (-0.95, 0.95):
@@ -460,6 +460,67 @@ def test_replay_cameras_frame_lab1_and_lab2() -> None:
     target = 0.5 * (np.min(points, axis=0) + np.max(points, axis=0))
     assert _points_fit_frame(np.asarray(points), pos16, target, 960, 540, 45.0)
     assert -89.0 <= pitch16 <= 89.0
+
+
+def test_log_lines_arrays_use_model_device() -> None:
+    """Viewer line arrays stay on the model device instead of Warp's default device."""
+    import warp as wp
+    from labs.lab_01_2link.render_mp4 import line_arrays
+    from shared.runtime import NewtonSim
+    from shared.scenes import build_two_link_scene
+
+    sim = NewtonSim(build_two_link_scene(torque_mode=True), device="newton-cpu")
+    device = str(sim.newton_model.device)
+    starts = np.zeros((4, 3), dtype=np.float32)
+    ends = np.ones((4, 3), dtype=np.float32)
+    colors = np.tile(np.array([[0.2, 0.85, 0.3]], dtype=np.float32), (4, 1))
+    arrays = line_arrays(starts, ends, colors, device)
+    assert all(str(arr.device) == device for arr in arrays)
+    assert str(wp.get_device()) == device or device.startswith("cpu")
+
+
+def test_replicate_origins_match_body_q_and_viewer_offsets_shift_them() -> None:
+    """Replicate base poses match the 1.4 m grid; ViewerGL offsets are a second shift."""
+    from types import SimpleNamespace
+
+    import newton
+    from newton.solvers import SolverMuJoCo
+    from newton.utils import compute_world_offsets
+    from labs.lab_02_ur5e_cube.render_mp4 import (
+        env_origins,
+        rendered_world_origins,
+        world_base_origins,
+    )
+    from shared.scenes import build_ur5e_scene, menagerie_available
+
+    if not menagerie_available():
+        pytest.skip("Menagerie UR5e is not installed")
+    bundle = build_ur5e_scene(torque_mode=False)
+    robot = newton.ModelBuilder()
+    SolverMuJoCo.register_custom_attributes(robot)
+    robot.add_mjcf(
+        bundle.xml_path.read_text(encoding="utf-8"),
+        parse_meshes=True,
+        parse_visuals=True,
+        visual_classes=bundle.visual_classes or ("visual",),
+        collider_classes=bundle.collider_classes or ("collision", "eef_collision"),
+        force_show_colliders=False,
+        ctrl_direct=True,
+        enable_self_collisions=True,
+    )
+    scene = newton.ModelBuilder()
+    scene.replicate(robot, copy_count=16, spacing=(1.4, 1.4, 0.0))
+    model = scene.finalize(device="cpu")
+    state = model.state()
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    physics = world_base_origins(model, state)
+    guessed = env_origins(16, (1.4, 1.4, 0.0))
+    assert np.max(np.abs(physics - guessed)) < 1e-5
+    visual = np.asarray(compute_world_offsets(16, (2.0, 2.0, 0.0), model.up_axis), dtype=np.float64)
+    viewer = SimpleNamespace(world_offsets=visual)
+    rendered = rendered_world_origins(model, state, viewer)
+    assert np.allclose(rendered, physics + visual)
+    assert float(np.ptp(rendered[:, 0])) > float(np.ptp(physics[:, 0])) + 1.0
 
 
 def test_benchmark_pid_vram_parser_and_schema() -> None:
