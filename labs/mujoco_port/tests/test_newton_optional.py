@@ -16,7 +16,7 @@ if str(SRC_DIR) not in sys.path:
 newton = pytest.importorskip("newton")
 
 from kinematics import Q_HOME, fk_tool0, home_rotation, solve_ik  # noqa: E402
-from runtime import MODELS_DIR, NewtonBackend  # noqa: E402
+from runtime import MODELS_DIR, MujocoCpuBackend, NewtonBackend  # noqa: E402
 
 
 def _newton_device() -> tuple[str, bool]:
@@ -75,18 +75,13 @@ def test_newton_colliding_pose_reports_obstacle_contacts() -> None:
     backend = NewtonBackend(
         MODELS_DIR / "scene_obstacles.xml", num_envs=1, device=device, use_cpu_solver=use_cpu
     )
-    # Fold the arm toward the first obstacle neighborhood; the exact IK is
-    # unnecessary because the assertion only needs some robot-obstacle contact.
-    q = np.array([[0.2, -0.4, 1.2, -1.2, -1.2, 0.0]], dtype=np.float64)
+    # Live RTX 4050 and CPU MuJoCo both report 6 obstacle contacts at this pose.
+    q = np.array([[-3.07, -0.55, 0.595, -3.109, -0.898, -3.098]], dtype=np.float64)
     backend.reset(q)
-    # Search a few nearby poses if the seed itself is still clear.
     found = backend.obstacle_contact_count()
-    if found == 0:
-        for pan in np.linspace(-0.4, 1.2, 8):
-            backend.reset(np.array([pan, -0.2, 1.4, -1.0, -1.4, 0.0]))
-            found = backend.obstacle_contact_count()
-            if found > 0:
-                break
+    cpu = MujocoCpuBackend(MODELS_DIR / "scene_obstacles.xml", num_envs=1, add_ground=True)
+    cpu.reset(q)
+    assert cpu.obstacle_contact_count() > 0
     assert found > 0
 
 
